@@ -8,12 +8,12 @@
 
 ## 安装 v3.2.3
 
-1. 从 [v3.2.3 发布页](https://github.com/ljj13/UOOC-FUCK-expand/releases/tag/v3.2.3) 下载 `uooc-assistant-pro-v3.2.3.zip`，解压到固定目录。
+1. [下载 uooc-assistant-pro-v3.2.3.zip](https://github.com/ljj13/UOOC-FUCK-expand/raw/refs/tags/v3.2.3/dist/uooc-assistant-pro-v3.2.3.zip) 并解压到固定目录。也可以在本版源码的 `dist/` 目录找到相同的安装包。
 2. 打开 `chrome://extensions` 或 `edge://extensions`，启用开发者模式。
 3. 点击「加载已解压的扩展程序」，选择包含 `manifest.json` 的目录。更新时可将文件覆盖到原安装目录，点击扩展卡片上的重新加载，再刷新已打开的课程页面。
 4. 停用重复的旧扩展或同类脚本，避免多个版本同时控制播放器。
 
-**版本说明**　本版由独立分支 `release/v3.2.3` 发布。升级时会清理旧版 App Token 和已停用的接口选项，保留视频偏好与 AI 服务配置。请以发布页的 ZIP 为准。
+**版本说明**　本版由独立分支 `release/v3.2.3` 发布。升级时会清理旧版 App Token 和已停用的接口选项，保留视频偏好与 AI 服务配置。详见 [v3.2.3 发布说明](https://github.com/ljj13/UOOC-FUCK-expand/releases/tag/v3.2.3)。
 
 ## 使用
 
