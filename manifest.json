@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "UOOC 助手 Pro（整合版）",
+  "name": "UOOC 课伴",
   "version": "3.2.3",
   "description": "UOOC 课程助手，提供视频倍速、静音、连播、弹窗提醒、测验辅助与讨论回复预览。",
   "permissions": [
@@ -34,7 +34,7 @@
   ],
   "action": {
     "default_popup": "popup/popup.html",
-    "default_title": "UOOC 助手 Pro",
+    "default_title": "UOOC 课伴",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

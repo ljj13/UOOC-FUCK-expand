@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * UOOC 助手 Pro（整合版）content script
+ * UOOC 课伴content script
  * 整合来源：
  *  - UOOC assistant v1.0.8（视频助手 + LLM 答题）
  *  - UOOC 助手 v41.1（全自动挂机引擎）
@@ -33,7 +33,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
       this.ready = chrome.storage.local.get(null)
         // 读取期间可能已经收到更新，优先保留 onChanged 写入的值。
         .then((items) => { this.cache = { ...items, ...this.cache }; })
-        .catch((e) => console.warn('[UOOC助手Pro] 存储读取失败（已降级继续）:', e));
+        .catch((e) => console.warn('[UOOC 课伴] 存储读取失败（已降级继续）:', e));
       // popup / options 改动实时同步到面板
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local') return;
@@ -59,7 +59,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
         for (const key of Object.keys(obj)) {
           if (this.cache[key] === obj[key]) this.cache[key] = previous[key];
         }
-        console.warn('[UOOC助手Pro] 存储写入失败:', e);
+        console.warn('[UOOC 课伴] 存储写入失败:', e);
         syncPanelControls();
         return false;
       }
@@ -86,7 +86,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
   const QUIZ_SEL = '#quizLayer, .smallTest-view';
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  console.log('[UOOC助手Pro] content script 已加载:', location.href);
+  console.log('[UOOC 课伴] content script 已加载:', location.href);
 
   // ==================== 3.5 异步兜底网 ====================
   // 任何来自本扩展的未处理 Promise 拒绝（"Uncaught (in promise)"）只降级为一条
@@ -101,7 +101,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
     const s = String((r && (r.stack || r.message)) || r || '');
     if (!s.includes(_uoocSelfUrl)) return; // 不是本扩展的异常：不动
     try { e.preventDefault(); } catch (err) { /* 忽略 */ }
-    console.warn('[UOOC助手Pro] 已拦截未处理的异步异常（不影响使用）:', r);
+    console.warn('[UOOC 课伴] 已拦截未处理的异步异常（不影响使用）:', r);
   });
 
   // ==================== 4. 日志（面板未创建前进缓冲区；按前缀分级上色） ====================
@@ -205,7 +205,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
       const other = currentVideo();
       if (other && other !== v) return;
       if (run.signal.aborted || !isCoursePage()) return;
-      if (Store.get('continueOn', true)) navigate('视频播完').catch((e) => console.warn('[UOOC助手Pro] 跳转异常（已拦截）:', e));
+      if (Store.get('continueOn', true)) navigate('视频播完').catch((e) => console.warn('[UOOC 课伴] 跳转异常（已拦截）:', e));
       else log('⏹ 视频播完（连播未勾选，不自动跳转）');
     });
 
@@ -472,7 +472,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
   // 否则任何内部异常都会变成 "Uncaught (in promise)"。
   function safeStartEngine(auto) {
     return startEngine(auto).catch((e) => {
-      console.warn('[UOOC助手Pro] 引擎启动异常（已拦截，不影响页面）:', e);
+      console.warn('[UOOC 课伴] 引擎启动异常（已拦截，不影响页面）:', e);
     });
   }
 
@@ -1313,12 +1313,12 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
         if (lastLogLine) ticker.textContent = lastLogLine.textContent;
       }
       if (!startBtn2 || !toggleBtn) {
-        console.warn('[UOOC助手Pro] 停靠条控件缺失，本轮跳过挂载');
+        console.warn('[UOOC 课伴] 停靠条控件缺失，本轮跳过挂载');
         dock.remove();
         return false;
       }
     } catch (e) {
-      console.warn('[UOOC助手Pro] 停靠条绑定失败，本轮跳过挂载:', e);
+      console.warn('[UOOC 课伴] 停靠条绑定失败，本轮跳过挂载:', e);
       dock.remove();
       return false;
     }
@@ -1533,7 +1533,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
           <div id="uooc-drag-bar">
             <span id="uooc-header-dot"></span>
             <div class="uooc-header-text">
-              <div class="uooc-header-title">UOOC Assistant</div>
+              <div class="uooc-header-title">UOOC 课伴</div>
               <div class="uooc-header-sub">Control Center</div>
             </div>
             <div class="uooc-bar-icons">
@@ -1633,7 +1633,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
     const on = (id, handler, evt = 'click') => {
       const el = document.getElementById(id);
       if (!el) {
-        console.warn('[UOOC助手Pro] 面板缺少控件 #' + id + '，跳过绑定');
+        console.warn('[UOOC 课伴] 面板缺少控件 #' + id + '，跳过绑定');
         return;
       }
       el.addEventListener(evt, handler);
@@ -1666,7 +1666,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
     const bindToggle = (id, key) => {
       const el = document.getElementById(id);
       if (!el) {
-        console.warn('[UOOC助手Pro] 面板缺少控件 #' + id + '，跳过绑定');
+        console.warn('[UOOC 课伴] 面板缺少控件 #' + id + '，跳过绑定');
         return;
       }
       el.addEventListener('change', async (e) => {
@@ -1745,7 +1745,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
       const now = Date.now();
       if (now - lastExpandAt < 500) return; // pointerup + click 双通道去重
       lastExpandAt = now;
-      try { expandPanel(true); } catch (e) { console.error('[UOOC助手Pro] 展开面板失败', e); }
+      try { expandPanel(true); } catch (e) { console.error('[UOOC 课伴] 展开面板失败', e); }
     }
     function clampDragPos(nl, nt, w) {
       // 左右边缘吸附：进入边缘 44px 范围就吸附到 12px 边距
@@ -1818,7 +1818,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
       // 兜底：pointer 事件被环境干扰时，click 仍可展开（500ms 去重防双触发）
       ball.addEventListener('click', () => tryExpandByUser());
     } else {
-      console.warn('[UOOC助手Pro] 未找到收起胶囊，跳过其绑定');
+      console.warn('[UOOC 课伴] 未找到收起胶囊，跳过其绑定');
     }
     on('uooc-min-btn', () => minimizePanel());
 
@@ -1846,7 +1846,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
           }
           if (!dockedMode) tryDock();
         } catch (e) {
-          console.warn('[UOOC助手Pro] 停靠看门狗异常（已跳过本轮）:', e);
+          console.warn('[UOOC 课伴] 停靠看门狗异常（已跳过本轮）:', e);
         }
       }, 1500);
     }
@@ -1969,7 +1969,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
         // discussionTick 是 async 且不 await：内部虽自带 try/catch，
         // 仍补一层 catch 防止未来改动引入未处理的 Promise 拒绝
         discussionTick(disc).catch((e) =>
-          console.warn('[UOOC助手Pro] 讨论流程异常（已拦截）:', e));
+          console.warn('[UOOC 课伴] 讨论流程异常（已拦截）:', e));
         if (discState && discState.skip) {
           discState.skip = false; // LLM 未配置 / 发帖冷却中：放行本轮，走下面的普通跨越
         } else if (!(discState && discState.done)) {
@@ -2029,7 +2029,7 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
       // 🌟 当前是大考但已打勾 -> 解除封印，自动前进
       if ((looksLikeQuiz || pageLevelQuestion) && isCompleted && !isJumping) {
         log('✅ 检测到大考已提交（绿勾亮起），自动继续前进...');
-        navigate('大考已完结跳过').catch((e) => console.warn('[UOOC助手Pro] 跳转异常（已拦截）:', e));
+        navigate('大考已完结跳过').catch((e) => console.warn('[UOOC 课伴] 跳转异常（已拦截）:', e));
         return;
       }
 
@@ -2065,13 +2065,13 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
             log(isAttachment
               ? '⏭️ 确认当前为附件/过渡页，执行安全跨越...'
               : '⏭️ 当前小节无视频内容（文本/文档等），自动跳过...');
-            navigate(isAttachment ? '附件跳过' : '无视频内容跳过').catch((e) => console.warn('[UOOC助手Pro] 跳转异常（已拦截）:', e));
+            navigate(isAttachment ? '附件跳过' : '无视频内容跳过').catch((e) => console.warn('[UOOC 课伴] 跳转异常（已拦截）:', e));
             noVideoTimer = 0;
           }
         }
       }
     } catch (e) {
-      console.error('[UOOC助手Pro] 主循环异常:', e);
+      console.error('[UOOC 课伴] 主循环异常:', e);
     }
   }
 
@@ -2110,11 +2110,11 @@ if (window.self === window.top && (isCoursePage() || isExamPage())) {
     setInterval(mainTick, 800);
     if (Store.get('engineRunning', false)) safeStartEngine(true);
 
-    console.log('[UOOC助手Pro] 初始化完成');
+    console.log('[UOOC 课伴] 初始化完成');
   })().catch((e) => {
     // 整链兜底：任何未预料的异常只降级记录，绝不冒泡成
     // chrome://extensions 里的 "Uncaught (in promise)" 错误条目。
-    console.warn('[UOOC助手Pro] 初始化异常（已降级继续，不影响页面）：', e);
+    console.warn('[UOOC 课伴] 初始化异常（已降级继续，不影响页面）：', e);
   });
 
 }

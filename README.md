@@ -1,4 +1,4 @@
-# UOOC 助手 Pro
+# UOOC 课伴
 
 ![version](https://img.shields.io/badge/version-3.2.3-blue)
 ![chrome](https://img.shields.io/badge/Chrome%20%7C%20Edge-MV3-brightgreen)
