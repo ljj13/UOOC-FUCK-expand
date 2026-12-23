@@ -2,22 +2,21 @@
 
 // 首次安装/更新时补齐默认配置
 chrome.runtime.onInstalled.addListener(async () => {
-  const cur = await chrome.storage.local.get(null);
+  // 升级时清理已移除功能的遗留数据，不读取其内容。
+  await chrome.storage.local.remove(['appToken', 'gateOn', 'apiDirectOn', 'popupSolveOn']);
   const defaults = {
     rateOn: true,
     rateValue: 2,
     muteOn: true,
     playOn: true,
     continueOn: true,
-    popupSolveOn: true,
-    gateOn: true,
+    popupReminderOn: true,
     discussionOn: true,
-    apiDirectOn: true,
-    appToken: '',
     llmEnabled: false,
     engineRunning: false,
     llmConfig: null
   };
+  const cur = await chrome.storage.local.get(Object.keys(defaults));
   const patch = {};
   for (const k of Object.keys(defaults)) {
     if (!(k in cur)) patch[k] = defaults[k];
@@ -72,8 +71,7 @@ function uoocPageProbe() {
       replyBtns: Array.from(document.querySelectorAll('button, a, [ng-click]'))
         .filter((n) => n.offsetHeight > 0 && /^回\s*复$/.test((n.textContent || '').trim()))
         .slice(0, 6)
-        .map((n) => n.tagName + '|' + String(n.className).slice(0, 40) + '|' + String(n.getAttribute('ng-click') || '').slice(0, 40)),
-      net: (window.__uoocNet || []).slice(-6)
+        .map((n) => n.tagName + '|' + String(n.className).slice(0, 40) + '|' + String(n.getAttribute('ng-click') || '').slice(0, 40))
     };
     if (window.angular) {
       const lnodes = document.querySelectorAll(
@@ -194,41 +192,7 @@ function uoocPageSubmitReply(cid, tid, content) {
     .catch((e) => ({ __err: 'discReply 失败: ' + String(e) }));
 }
 
-// 网络钩子：记录讨论相关请求（诊断 + 兜底直连线索）。幂等，多 frame 注入安全。
-function uoocNetHook() {
-  if (window.__uoocNetInstalled) return { already: true };
-  window.__uoocNetInstalled = true;
-  var recs = [];
-  window.__uoocNet = recs;
-  function rec(method, url, body) {
-    try {
-      var u = String(url || '');
-      var b = String(body || '');
-      if (!/disc|reply|tiezi|comment/i.test(u + b) && !/^POST/.test(method + ' ')) return;
-      recs.push({ m: method, u: u.slice(0, 160), b: b.slice(0, 240) });
-      if (recs.length > 30) recs.shift();
-    } catch (e) { /* 忽略 */ }
-  }
-  var of = window.fetch;
-  if (of) {
-    window.fetch = function (input, init) {
-      try {
-        var u = typeof input === 'string' ? input : (input && input.url);
-        rec((init && init.method) || (input && input.method) || 'GET', u, init && init.body);
-      } catch (e) { /* 忽略 */ }
-      return of.apply(this, arguments);
-    };
-  }
-  var oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function (m, u) { this.__uoocM = m; this.__uoocU = u; return oo.apply(this, arguments); };
-  XMLHttpRequest.prototype.send = function (body) {
-    try { rec(this.__uoocM, this.__uoocU, body); } catch (e) { /* 忽略 */ }
-    return os.apply(this, arguments);
-  };
-  return { installed: true };
-}
-
-const PAGE_INJECT = { probe: uoocPageProbe, submit: uoocPageSubmitReply, hook: uoocNetHook };
+const PAGE_INJECT = { probe: uoocPageProbe, submit: uoocPageSubmitReply };
 
 // 页面世界求值入口：content script 访问不到页面 angular/DIR_EDITORS，
 // 由这里用 chrome.scripting(world:'MAIN') 在页面世界执行
@@ -248,7 +212,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .map((r) => (r && 'result' in r ? r.result : null))
       .filter((r) => r && !r.__err);
     const hit = results.find((r) => (r.detail && r.detail.tid) || (r.list && r.list.length)) || results[0] || null;
-    if (msg.fn === 'hook') { sendResponse({ result: { ok: true, frames: (injections || []).length } }); return; }
     if (hit) { sendResponse({ result: hit }); return; }
     const anyErr = (injections || [])
       .map((r) => (r && 'result' in r ? r.result : null))
@@ -258,20 +221,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true; // 异步 sendResponse
 });
 
+// 取消只作用于发起请求的标签页和文档，独立的手动请求不参与引擎取消。
+const pendingChats = new Map();
+
 // LLM 请求统一走 Service Worker：
 // 1) 不受页面 CSP / CORS 限制（需在设置页保存时授予 API 域名的可选权限）；
 // 2) API Key 只存在 chrome.storage.local，不进入页面脚本环境。
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || msg.type !== 'LLM_CHAT') return;
+  if (!msg || !['LLM_CHAT', 'LLM_TEST', 'LLM_CANCEL'].includes(msg.type)) return;
+  const key = sender.tab && Number.isInteger(msg.requestId)
+    ? [sender.tab.id, sender.documentId, msg.requestId].join('/') : null;
+  if (msg.type === 'LLM_CANCEL') {
+    pendingChats.get(key)?.abort();
+    sendResponse({ ok: true });
+    return;
+  }
+  const testing = msg.type === 'LLM_TEST';
+  // 仅设置页可使用未保存的配置，日常请求始终读取持久化配置。
+  if (testing && sender.url !== chrome.runtime.getURL('options/options.html')) {
+    sendResponse({ ok: false, error: '请从设置页测试连接' });
+    return;
+  }
 
+  const controller = key ? new AbortController() : null;
+  if (controller) pendingChats.set(key, controller);
   (async () => {
     try {
-      const { llmConfig } = await chrome.storage.local.get('llmConfig');
-      const cfg = llmConfig || {};
-      if (!cfg.baseUrl || !cfg.apiKey) {
+      const cfg = testing ? msg.config : (await chrome.storage.local.get('llmConfig')).llmConfig;
+      const payload = testing
+        ? { messages: [{ role: 'user', content: '请只回复两个字符：OK' }], temperature: 0 }
+        : msg.payload;
+      if (!cfg?.baseUrl || !cfg.apiKey) {
         return sendResponse({ ok: false, error: '未配置 API，请点击面板 ⚙️ 打开设置页' });
       }
       const resp = await fetch(normalizeApiUrl(cfg.baseUrl), {
+        signal: controller?.signal,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -279,18 +263,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         },
         body: JSON.stringify({
           model: cfg.model || 'gpt-3.5-turbo',
-          messages: msg.payload.messages,
-          temperature: msg.payload.temperature === undefined ? 0.3 : msg.payload.temperature
+          messages: payload.messages,
+          temperature: payload.temperature ?? 0.3
         })
       });
-      const data = await resp.json().catch(() => ({}));
-      sendResponse({ ok: resp.ok, status: resp.status, data });
+      if (!resp.ok) return sendResponse({ ok: false, status: resp.status, error: 'HTTP ' + resp.status });
+      const data = await resp.json().catch(() => null);
+      const text = data?.choices?.[0]?.message?.content;
+      if (typeof text !== 'string' || !text.trim()) {
+        return sendResponse({ ok: false, error: '服务未返回有效的聊天消息，请检查接口地址和模型' });
+      }
+      sendResponse(testing ? { ok: true, text: text.trim() } : { ok: true, status: resp.status, data });
     } catch (e) {
+      if (controller?.signal.aborted) return sendResponse({ ok: false, error: '请求已取消' });
       sendResponse({
         ok: false,
         error: String((e && e.message) || e) +
           '（若提示 Failed to fetch，请到设置页重新保存配置并同意跨域授权）'
       });
+    } finally {
+      if (controller) pendingChats.delete(key);
     }
   })();
 

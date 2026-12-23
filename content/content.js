@@ -9,30 +9,16 @@
  * 整合要点：
  *  - GM_setValue/GM_getValue -> chrome.storage.local（面板 / popup / options 三端同步）
  *  - 两套 UI 合并为一个悬浮控制台（可拖拽 / 最小化成小球 / 日志窗口）
- *  - 弹窗小题三层策略：内存嗅探 -> LLM 兜底 -> 合法组合穷举
- *  - 隐身模块（伪装可见/焦点）只在非考试页面启用，避免干扰考试页环境
+ *  - 视频弹窗提醒，测验由用户确认提交
  *  - 引擎状态持久化，页面刷新 / 换课自动续跑
  */
 
-if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运行
+const isExamPage = () => /\/exam/i.test(location.pathname);
+const isCoursePage = () => !isExamPage() && /\/(learn|course)(\/|$)/i.test(location.pathname);
 
-  // ==================== 0. 页面类型 ====================
-  const isExamPage = () => location.pathname.includes('/exam');
-
-  // ==================== 1. 隐身模块（仅学习页，document_start 立即生效） ====================
-  // ⚠️ 有意不作用于考试页：考试页可能有切屏检测，且脚本一并不需要在那里挂机。
-  if (!isExamPage()) {
-    Object.defineProperty(document, 'hidden', { value: false, writable: false });
-    Object.defineProperty(document, 'visibilityState', { value: 'visible', writable: false });
-    document.hasFocus = () => true; // 焦点锁死：保障全屏打游戏不暂停
-
-    const blockEvent = (e) => e.stopImmediatePropagation();
-    document.addEventListener('visibilitychange', blockEvent, true);
-    window.addEventListener('blur', blockEvent, true);
-    window.addEventListener('focus', blockEvent, true);
-    document.addEventListener('blur', blockEvent, true);
-    // ⚠️ 不拦截 mouseout / mouseleave：layui 弹层收尾和菜单隐藏依赖它们，掐掉会让弹窗按钮点不动。
-
+// 在任何 DOM 操作、存储读取或事件绑定之前判断页面范围。
+if (window.self === window.top && (isCoursePage() || isExamPage())) {
+  if (isCoursePage()) {
     // 🎬 任何 video 一开始加载/播放就立刻接管（装守护 + 上倍速/静音），
     //    loadstart / play 不冒泡，但捕获阶段照样会在 document 上触发。
     document.addEventListener('loadstart', onVideoActivity, true);
@@ -45,32 +31,52 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     ready: null,
     init() {
       this.ready = chrome.storage.local.get(null)
-        .then((items) => Object.assign(this.cache, items))
+        // 读取期间可能已经收到更新，优先保留 onChanged 写入的值。
+        .then((items) => { this.cache = { ...items, ...this.cache }; })
         .catch((e) => console.warn('[UOOC助手Pro] 存储读取失败（已降级继续）:', e));
       // popup / options 改动实时同步到面板
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local') return;
         for (const [k, v] of Object.entries(changes)) this.cache[k] = v.newValue;
+        if (changes.discussionOn || changes.llmEnabled) discState = null;
+        if (engineReady && changes.engineRunning) {
+          if (!this.cache.engineRunning) stopEngine(false);
+          else if (isCoursePage()) safeStartEngine(true);
+        }
+        if (engineReady && isCoursePage()) syncVideoControls(changes);
         syncPanelControls();
       });
     },
     get(k, d) { return this.cache[k] === undefined ? d : this.cache[k]; },
-    set(obj) {
+    async set(obj) {
+      const previous = {};
+      for (const key of Object.keys(obj)) previous[key] = this.cache[key];
       Object.assign(this.cache, obj);
-      // 内部消化失败：存储写入异常不允许变成未处理的 Promise 拒绝
-      return chrome.storage.local.set(obj)
-        .catch((e) => console.warn('[UOOC助手Pro] 存储写入失败（已降级继续）:', e));
+      try {
+        await chrome.storage.local.set(obj);
+        return true;
+      } catch (e) {
+        for (const key of Object.keys(obj)) {
+          if (this.cache[key] === obj[key]) this.cache[key] = previous[key];
+        }
+        console.warn('[UOOC助手Pro] 存储写入失败:', e);
+        syncPanelControls();
+        return false;
+      }
     }
   };
   Store.init();
 
   // ==================== 3. 全局状态 ====================
+  let engineReady = false;
+  let pausedByUser = false;
+  // 每次停止使旧任务永久失效，避免快速重启时旧回调误认新一轮仍在运行。
+  let run = new AbortController();
   let engineStarted = false;      // 挂机引擎开关（点火）
   let isJumping = false;          // 正在跳转章节
   let isCoolingDown = false;      // 展开章节后的物理冷静期
   let noVideoTimer = 0;           // 无视频累计秒数（附件跳过用）
   let isExamAlarmed = false;      // 独立测验警报
-  let isPopupAlarmed = false;     // 弹窗小题超时警报
   let isVerifyAlarmed = false;    // 智能验证弹窗警报
   let wasPopActive = false;       // 上一轮弹窗是否可见（检测"新一轮弹窗"）
   let lastSuccessIdx = -1;        // 目录雷达上次成功命中的索引
@@ -166,7 +172,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
 
   // 🎚️ 把倍速/静音按面板勾选按下去。只纠偏勾选了的项，不碰用户手动设置的其它项。
   function applyVideoPrefs(v) {
-    if (!v) return;
+    if (!v || !isCoursePage()) return;
     hookVideo(v);
     if (Store.get('muteOn', true) && !v.muted) v.muted = true;
     if (Store.get('rateOn', true)) {
@@ -175,7 +181,20 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     }
   }
 
-  // 🎬 给视频装上守护（拦截站点暂停指令 + 播完按"连播"跳下一节）
+  // 悬浮面板、Popup 与设置页共用同一条变更路径。仅在关闭时恢复默认，
+  // 避免无关配置更新覆盖用户在播放器里做的调整。
+  function syncVideoControls(changes) {
+    if (!(changes.rateOn || changes.rateValue || changes.muteOn || changes.playOn)) return;
+    const video = currentVideo();
+    if (video) {
+      if (changes.rateOn?.newValue === false) video.playbackRate = 1;
+      if (changes.muteOn?.newValue === false) video.muted = false;
+      applyVideoPrefs(video);
+    }
+    if (changes.playOn) setPlayback(Store.get('playOn', true), video);
+  }
+
+  // 🎬 应用视频偏好并监听播放结束
   function hookVideo(v) {
     if (!v || v.dataset.hook) return;
     v.dataset.hook = 'true';
@@ -185,6 +204,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
       //    那种 hidden 的播完不能触发跳章。
       const other = currentVideo();
       if (other && other !== v) return;
+      if (run.signal.aborted || !isCoursePage()) return;
       if (Store.get('continueOn', true)) navigate('视频播完').catch((e) => console.warn('[UOOC助手Pro] 跳转异常（已拦截）:', e));
       else log('⏹ 视频播完（连播未勾选，不自动跳转）');
     });
@@ -194,27 +214,24 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     ['loadedmetadata', 'loadeddata', 'canplay', 'play', 'playing'].forEach((ev) =>
       v.addEventListener(ev, () => applyVideoPrefs(v)));
 
-    // 🌟 底层夺权：废掉站点的恶意暂停指令。
-    //    但弹窗小题"正显示着"的时候必须放行 —— 那会儿得让站点自己的状态机说了算。
-    //    ⚠️ 收尾后题层只是 display:none 还留在 DOM 里，所以必须按"是否可见"判断。
-    const originalPause = v.pause;
-    v.pause = function () {
-      if (v.ended || popupVisible(document.querySelector(QUIZ_SEL))) return originalPause.call(v);
-      const keepPlaying = engineStarted || Store.get('playOn', true);
-      if (keepPlaying) {
-        console.log('🛡️ 已拦截 UOOC 的恶意暂停指令');
-        return;
-      }
-      return originalPause.call(v);
-    };
-    log('🚀 视频守护开启');
+    log('视频偏好已应用');
   }
 
-  // 确保视频在播。引擎模式永远续播；手动模式听"播放"勾选。
+  // 用户明确暂停时，主循环不能在下一次轮询立刻恢复播放。
+  function setPlayback(on, video = currentVideo()) {
+    pausedByUser = !on;
+    if (!video || !isCoursePage()) return;
+    if (on) {
+      if (video.paused && !video.ended) video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }
+
   function resumeVideo() {
+    if (!isCoursePage() || pausedByUser || run.signal.aborted) return;
     const v = currentVideo();
-    if (!v) return;
-    hookVideo(v);
+    if (!v || popupVisible(document.querySelector(QUIZ_SEL))) return;
     applyVideoPrefs(v);
     const shouldPlay = engineStarted || Store.get('playOn', true);
     if (shouldPlay && v.paused && !v.ended) v.play().catch(() => {});
@@ -245,15 +262,6 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     });
   }
 
-  function closeQuizLayer(layer) {
-    try {
-      const ownClose = layer.querySelector('.layui-layer-close, .close');
-      if (ownClose) ownClose.click(); // 优先走站点自己的关闭流程，让它的状态机一起复位
-    } catch (e) { /* 忽略 */ }
-    if (layer) layer.style.display = 'none';
-    unlockPage();
-  }
-
   // 🧹 孤儿遮罩清理：题目层已经没了，遮罩却还压着页面 -> 全页点击失效。每轮主循环自愈。
   function cleanOrphanShade() {
     const shade = document.querySelector('.layui-layer-shade');
@@ -276,340 +284,11 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     log('🧹 检测到孤儿遮罩，已清理，页面恢复点击');
   }
 
-  // ==================== 6. 弹窗小题（嗅探 -> LLM -> 穷举） ====================
-
+  // 视频小题由用户在站点上处理。
   function popupVisible(el) {
     if (!el) return false;
     const st = window.getComputedStyle(el);
     return el.offsetHeight > 10 && st.display !== 'none' && st.visibility !== 'hidden';
-  }
-
-  function quizInputs(layer) {
-    return Array.from(layer.querySelectorAll('input[type="radio"], input[type="checkbox"]'));
-  }
-
-  function quizSubmitBtn(layer) {
-    return layer.querySelector('button.btn-success')
-      || Array.from(layer.querySelectorAll('button')).find((b) => b.innerText.includes('确'))
-      || null;
-  }
-
-  // 按位掩码把选项拨到目标状态（只点需要改变的那些）
-  function applyMask(inputs, mask) {
-    inputs.forEach((inp, j) => {
-      const want = !!(mask & (1 << j));
-      if (inp.checked === want) return;
-      const opt = inp.closest('label.ti-a, .ti-alist > div') || inp.closest('label') || inp.parentElement;
-      if (opt) opt.click();
-      if (inp.checked !== want) inp.click();
-      // 🔑 优课是 AngularJS：只改 DOM 的 checked 不会同步到它的数据模型，
-      //    交卷时会表现为"选了却没选"。补一发 input/change 让它认账。
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-      inp.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-  }
-
-  // 有些 Angular 指令绑的是 mousedown 而不是 click，光调 .click() 可能完全不触发
-  function clickHard(el) {
-    if (!el) return;
-    const o = { bubbles: true, cancelable: true, view: window };
-    el.dispatchEvent(new MouseEvent('mousedown', o));
-    el.dispatchEvent(new MouseEvent('mouseup', o));
-    el.click();
-  }
-
-  // 文本归一化：把所有空白（含 &nbsp; / 全角空格）统统去掉再比。
-  // 源数据题面是 HTML，textContent 与页面 innerText 的空白形态经常不一致，只 trim() 会误判"匹配不上"。
-  const normText = (s) => String(s || '').replace(/[\s\u00a0\u3000]+/g, '');
-
-  const htmlText = (html) => {
-    const tmp = document.createElement('div');
-    tmp.innerHTML = html || '';
-    return tmp.textContent || '';
-  };
-
-  // 🧠 主路径：答案明文写在 div[uooc-video] 的 source 属性里，直接读。
-  function sniffMask(layer, inputs) {
-    const fail = (why) => { layer.dataset.sniffFail = why; return null; };
-    layer.dataset.sniffFail = '';
-    try {
-      const sourceDiv = document.querySelector('div[uooc-video]');
-      if (!sourceDiv) return fail('页面上没有 div[uooc-video]');
-      const sourceStr = sourceDiv.getAttribute('source');
-      if (!sourceStr) return fail('div[uooc-video] 没有 source 属性');
-
-      let source;
-      try { source = JSON.parse(sourceStr); }
-      catch (e) { return fail('source 不是合法 JSON'); }
-      if (!source || !Array.isArray(source.quiz) || !source.quiz.length) {
-        return fail('source 里没有 quiz 数组');
-      }
-
-      let qEl = layer.querySelector('.ti-q-c');
-      if (!qEl) qEl = document.querySelector('.ti-q-c');
-      if (!qEl) return fail('找不到 .ti-q-c');
-
-      const domQ = normText(qEl.textContent || qEl.innerText);
-
-      let hit = source.quiz.find((q) => {
-        const s = normText(htmlText(q.question));
-        return s && (s === domQ || domQ.includes(s) || s.includes(domQ));
-      });
-      // 兜底 1：整个题块只有一道题，直接用
-      if (!hit && source.quiz.length === 1) hit = source.quiz[0];
-      // 兜底 2：按顺序对齐 —— 页面第 k 个 .ti-q-c 对应 source.quiz[k]
-      if (!hit) {
-        const k = Array.from(document.querySelectorAll('.ti-q-c')).indexOf(qEl);
-        if (k >= 0 && source.quiz[k]) hit = source.quiz[k];
-      }
-      if (!hit) return fail(`题面匹配不上（页面题面开头："${domQ.slice(0, 12)}"）`);
-
-      const raw = Array.isArray(hit.answer) ? hit.answer.join('') : String(hit.answer);
-      const letters = raw.match(/[A-Z]/g) || [];
-      if (!letters.length) {
-        return fail(`答案字段里没有字母（原值："${String(hit.answer).slice(0, 20)}"）`);
-      }
-
-      // 字母 -> 选项：优先认选项自带的 "A." 前缀标签，认不出再退回位置索引
-      const opts = Array.from(layer.querySelectorAll('.ti-alist > div, label.ti-a'));
-      let mask = 0;
-      for (const L of letters) {
-        let opt = opts.find((o) => new RegExp('^\\s*' + L + '\\s*[.、,，:：]').test(o.innerText.trim()));
-        if (!opt) opt = opts[L.charCodeAt(0) - 65];
-        if (!opt) continue;
-        const inp = opt.querySelector('input[type="radio"], input[type="checkbox"]');
-        const idx = inputs.indexOf(inp);
-        if (idx >= 0) mask |= (1 << idx);
-      }
-      return mask
-        ? { mask, letters: letters.join('') }
-        : fail(`答案 ${letters.join('')} 映射不到任何选项（题层里 ${opts.length} 个候选项）`);
-    } catch (e) {
-      console.error(e);
-      return fail('嗅探抛异常，见控制台');
-    }
-  }
-
-  // 🤖 第二层：嗅探失败且 LLM 已启用时，把题面发给大模型要一个字母答案（单次采样）
-  async function llmPopupOnce(layer, inputs) {
-    const qEl = layer.querySelector('.ti-q-c');
-    const opts = Array.from(layer.querySelectorAll('.ti-alist > div, label.ti-a'));
-    if (!qEl || !opts.length) return null;
-
-    let prompt = '请回答以下选择题，只返回答案选项字母（多选如 AB），不要任何解释。\n\n';
-    prompt += `题目：${qEl.innerText.trim()}\n`;
-    opts.forEach((o, i) => {
-      const t = o.innerText.trim().replace(/^[A-H]\s*[.、,，:：]\s*/, '');
-      prompt += `${String.fromCharCode(65 + i)}. ${t}\n`;
-    });
-
-    const res = await llmChat([{ role: 'user', content: prompt }], 0.3);
-    if (!res || !res.ok) return null;
-    const text = (res.data && res.data.choices && res.data.choices[0] &&
-      res.data.choices[0].message && res.data.choices[0].message.content) || '';
-    const letters = [...new Set(text.match(/[A-H]/g) || [])].slice(0, inputs.length);
-    if (!letters.length) return null;
-
-    let mask = 0;
-    for (const L of letters) {
-      const inp = inputs[L.charCodeAt(0) - 65];
-      if (inp) mask |= (1 << inputs.indexOf(inp));
-    }
-    return mask ? { mask, letters: letters.join('') } : null;
-  }
-
-  // 🗳️ 采样投票：并行问 3 次，取多数；票数并列时补问 2 次再投，仍并列则放弃。
-  // （借鉴 fastuooc 的 self-consistency 方案，显著降低单次幻觉答错率）
-  async function llmPopupMaskVote(layer, inputs) {
-    const c = Store.get('llmConfig', null);
-    if (!Store.get('llmEnabled', false) || !c || !c.baseUrl || !c.apiKey) return null;
-
-    const ask = () => llmPopupOnce(layer, inputs).catch(() => null);
-    const first = await Promise.all([ask(), ask(), ask()]);
-    let pick = majorityVote(first);
-    if (pick.tied) {
-      const extra = await Promise.all([ask(), ask()]);
-      pick = majorityVote(first.concat(extra));
-    }
-    if (pick.tied) {
-      if (first.every((r) => r === null)) log('🤖 LLM 采样全部失败，请检查 API 配置（设置页可测试连接）');
-      return null;
-    }
-    log(`🗳️ LLM 投票：${pick.letters}（${pick.votes}/${pick.total} 票）`);
-    return pick;
-  }
-
-  function majorityVote(results) {
-    const valid = results.filter(Boolean);
-    if (!valid.length) return { tied: true };
-    const groups = new Map();
-    for (const r of valid) {
-      const key = r.letters.split('').sort().join('');
-      if (!groups.has(key)) groups.set(key, { key, count: 0, rep: r });
-      groups.get(key).count++;
-    }
-    let best = null;
-    for (const g of groups.values()) {
-      if (!best || g.count > best.count) best = g;
-    }
-    const tops = [...groups.values()].filter((g) => g.count === best.count);
-    if (tops.length !== 1) return { tied: true };
-    return { tied: false, mask: best.rep.mask, letters: best.rep.letters, votes: best.count, total: valid.length };
-  }
-
-  // 🚦 单选组一次只能点一个 —— 多 bit 掩码对 radio 根本点不出来，这类组合纯属浪费。
-  function maskAchievable(inputs, mask) {
-    const seen = new Set();
-    for (let j = 0; j < inputs.length; j++) {
-      if (!(mask & (1 << j))) continue;
-      const inp = inputs[j];
-      if (inp.type !== 'radio') continue;
-      const key = inp.name || `__r${j}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-    }
-    return true;
-  }
-
-  // 🧭 当前小节的指纹：用来区分"题被答掉了"和"页面整个跳走了"
-  function sectionKey() {
-    const n = document.querySelector('.oneline.active, .basic.active');
-    return n ? n.innerText.trim().slice(0, 24) : '';
-  }
-
-  // 🩺 交卷失败时把现场打出来，日志里直接定位原因
-  function quizDiagnose(layer) {
-    const btn = quizSubmitBtn(layer);
-    const n = quizInputs(layer).length;
-    const checked = layer.querySelectorAll('input:checked').length;
-    const toast = Array.from(document.querySelectorAll('.layui-layer-content'))
-      .map((e) => (e.innerText || '').trim()).filter(Boolean).join(' | ').slice(0, 60);
-    log(`🧪 输入框 ${n} 个 / 已勾选 ${checked} 个 / 按钮 ${btn ? `class="${btn.className}" disabled=${btn.disabled}` : '未找到'}`);
-    if (btn) log(`🧪 按钮HTML: ${btn.outerHTML.slice(0, 90)}`);
-    if (toast) log(`🧪 站点提示: ${toast}`);
-  }
-
-  // 题目块的文本指纹。优课的弹窗小测答完之后不会消失（长在视频下方），只贴判分结果，
-  // 所以"弹窗是否消失"是永远不成立的判据，真正信号是——题目块的文本变了。
-  function layerText(layer) {
-    return (layer.innerText || '').replace(/\s+/g, '');
-  }
-
-  function verdict(text) {
-    if (/回答错误|答案错误|答错了|答错|不正确/.test(text)) return '（站点判为答错）';
-    if (/回答正确|答案正确|答对了|答对/.test(text)) return '（站点判为答对）';
-    return '';
-  }
-
-  // 🧹 收尾：把题层和 layui 遮罩一起收掉，并恢复播放（等价于面板上的急救键）
-  function finishPopupQuiz(layer) {
-    unlockPage();
-    if (layer) {
-      layer.style.display = 'none';
-      layer.dataset.triedMask = '0';
-      layer.dataset.ghostSince = '';
-    }
-    isPopupAlarmed = false;
-    resumeVideo();
-  }
-
-  // 🎯 主入口（弹窗小题）：嗅探 → LLM 采样投票 → 穷举兜底。
-  // 弹窗小题分值低、站点即时判分，穷举的代价可接受（v2.2 恢复，仅限弹窗；
-  // 考试/章节测验不走盲穷举，见闯关流水线的「只爆破错题」）。
-  async function handlePopupQuiz(layer) {
-    if (!layer || layer.dataset.busy === '1') return;
-
-    const inputs = quizInputs(layer);
-    if (!inputs.length || !quizSubmitBtn(layer)) return; // 还没渲染完，或只是空壳
-
-    const tried = Number(layer.dataset.triedMask || 0);
-    const qSig = (layer.querySelector('.ti-q-c')?.innerText || '').trim();
-    const sec0 = sectionKey();
-    const total = (1 << inputs.length) - 1;
-    const MAX_TRY = 24;
-
-    // 候选顺序：嗅探命中只交它自己（站点自己的答案，多交反而可能覆盖）；
-    // 否则 LLM 投票答案打头，后面跟穷举组合兜底。
-    const order = [];
-    let firstLabel = null;
-    const sniff = sniffMask(layer, inputs);
-    if (sniff) {
-      order.push(sniff.mask);
-      firstLabel = `🎯 内存嗅探命中 ${sniff.letters}`;
-    } else {
-      const c = Store.get('llmConfig', null);
-      if (Store.get('llmEnabled', false) && c && c.baseUrl && c.apiKey) {
-        log(`⚠️ 嗅探未命中（${layer.dataset.sniffFail || '未知原因'}），LLM 采样投票中...`);
-        const llm = await llmPopupMaskVote(layer, inputs).catch(() => null);
-        if (llm) {
-          order.push(llm.mask);
-          firstLabel = `🗳️ LLM投票 ${llm.letters}`;
-        }
-      }
-      // 穷举兜底：跳过已试过的组合和单选点不出来的多 bit 组合
-      for (let m = 1; m <= total && order.length < MAX_TRY + 1; m++) {
-        if ((tried & m) || !maskAchievable(inputs, m) || order.includes(m)) continue;
-        order.push(m);
-      }
-    }
-    if (!order.length) return;
-
-    layer.dataset.busy = '1';
-    let accepted = false;
-    try {
-      for (const mask of order) {
-        if (!popupVisible(document.querySelector(QUIZ_SEL))) break;
-        const cur = quizInputs(layer);
-        if (cur.length !== inputs.length) break;                      // 结构变了，交给主循环重来
-        if ((layer.querySelector('.ti-q-c')?.innerText || '').trim() !== qSig) break; // 换题了
-
-        // ⚠️ 每轮都重新取按钮：站点可能在提交后重新渲染整个题目块，旧引用会变成废节点
-        const btn = quizSubmitBtn(layer);
-        if (!btn) break;
-
-        if (firstLabel) {
-          log(firstLabel + '，提交…');
-          firstLabel = null;
-        } else {
-          log(`🔨 穷举组合 ${mask.toString(2).padStart(inputs.length, '0')}`);
-        }
-
-        const before = layerText(layer);
-        applyMask(cur, mask);
-        layer.dataset.triedMask = String(Number(layer.dataset.triedMask || 0) | mask);
-        await wait(200);
-        clickHard(btn);
-        await wait(1200);
-
-        if (!popupVisible(document.querySelector(QUIZ_SEL))) {
-          // 弹窗真没了也可能是"页面整体跳走了"，那不是我们答对的
-          if (sectionKey() !== sec0) log('↩️ 弹窗消失但页面已跳转，不计为作答成功');
-          else log('✅ 弹窗已关闭，作答成功');
-          accepted = true;
-          break;
-        }
-
-        // 🎯 题目块内容变了 = 站点已受理这次交卷
-        const after = layerText(layer);
-        if (after !== before) {
-          log(`🎯 交卷已受理${verdict(after)}`);
-          accepted = true;
-          break;
-        }
-        // 内容没变 = 这次点击没被受理，换下一个候选再试
-      }
-
-      if (!accepted) {
-        log('⚠️ 候选穷尽仍未被受理，收尾并提醒人工（诊断如下）');
-        quizDiagnose(layer);
-        speak('弹窗小题请手动处理');
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      finishPopupQuiz(layer); // 🧹 弹窗小题无论结果都收尾，不阻塞引擎
-      layer.dataset.busy = '0';
-    }
   }
 
   // ==================== 7. 章节导航（连播） ====================
@@ -623,7 +302,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
   }
 
   async function navigate(reason = '视频结束') {
-    if (isJumping || isCoolingDown) return;
+    const { signal } = run;
+    if (signal.aborted || !isCoursePage() || isJumping || isCoolingDown) return;
     isJumping = true;
     log(`🎬 [${reason}] 正在定位下一任务...`);
 
@@ -631,6 +311,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
       .find((e) => e.innerText.trim() === '目录' && e.offsetHeight > 0);
     if (dirTab && !dirTab.classList.contains('active')) strike(dirTab);
     await wait(600);
+    if (signal.aborted) return;
+    if (!isCoursePage()) { isJumping = false; return; }
 
     const radar = Array.from(document.querySelectorAll('.basic, .catalog-item, div[ng-click*="goSource"]'))
       .filter((el) => {
@@ -662,47 +344,38 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
         isCoolingDown = true;
         noVideoTimer = 0;
         setTimeout(() => {
+          if (signal.aborted) return;
           isCoolingDown = false;
           log('🚦 冷静期结束，开始入室检查！');
         }, 3500);
       }
-    } else {
+    } else if (curIdx >= 0 && curIdx === radar.length - 1) {
       endReached = true;
       log('🎉 进度封顶，本页任务全部刷完！');
       speak('所有课程已刷完');
-    }
-
-    setTimeout(() => { isJumping = false; }, 3000);
-  }
-
-  // ==================== 8. 音频心跳 / 语音 / 引擎点火 ====================
-
-  let audioCtx = null;
-  function ensureHeartbeat() {
-    if (audioCtx) {
-      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      if (engineStarted) {
+        stopEngine();
+        return;
+      }
+    } else {
+      // 目录未渲染或当前项未知时，不能据此停止其他标签页。
+      isJumping = false;
+      log('⚠️ 暂时无法确认目录位置，请检查目录是否加载完成');
       return;
     }
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new AC();
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      gain.gain.value = 0.001; // 人耳听不见的音量，防后台降频
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
-      osc.start();
-    } catch (e) {
-      console.log('[UOOC助手Pro] 音频心跳创建失败', e);
-    }
+
+    setTimeout(() => { if (!signal.aborted) isJumping = false; }, 3000);
   }
+
+  // ==================== 8. 语音和提示音 ====================
+  let audioCtx = null;
 
   // 原生合成"叮"提示音
   function playDing() {
     try {
-      if (!audioCtx) ensureHeartbeat();
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       if (!audioCtx) return;
-      if (audioCtx.state === 'suspended') audioCtx.resume();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
       const dingOsc = audioCtx.createOscillator();
       const dingGain = audioCtx.createGain();
       dingOsc.type = 'sine';
@@ -728,39 +401,69 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
   }
 
   async function startEngine(auto = false) {
-    if (engineStarted) return;
+    if (engineStarted || !isCoursePage()) return;
+    if (run.signal.aborted) run = new AbortController();
+    const { signal } = run;
+    // 在申请常亮锁前更新按钮，让启动中的任务也能立即停止。
+    engineStarted = true;
+    pausedByUser = false;
+    if (!auto) {
+      Store.set({ engineRunning: true }).then(ok => {
+        if (!ok && !signal.aborted) log('⚠️ 仅本页已启动，跨页同步失败，刷新后可能无法继续。');
+      });
+    }
+    updateEngineBtn();
     endReached = false;
-    // ⚠️ 自动续跑路径没有用户手势：此时创建/恢复 AudioContext 会触发
-    // Chrome 自动播放策略警告（扩展错误页里的 "AudioContext was not allowed to start"）。
-    // 心跳只在手动点火（有真实点击手势）时启动；自动续跑的防降频由伪装可见性兜底。
-    if (!auto) ensureHeartbeat();
+    if (!auto) playDing();
 
     try {
       if ('wakeLock' in navigator) {
-        wakeLock = await navigator.wakeLock.request('screen');
+        const lock = await navigator.wakeLock.request('screen');
+        if (signal.aborted) {
+          await lock.release();
+          return;
+        }
+        wakeLock = lock;
         log('🌞 屏幕常亮锁已激活');
       }
     } catch (e) {
-      log('⚠️ 常亮锁申请失败，请保持浏览器前台');
+      if (!signal.aborted) log('⚠️ 常亮锁申请失败，请保持浏览器前台');
     }
-
-    engineStarted = true;
-    Store.set({ engineRunning: true });
-    updateEngineBtn();
-    log('🔥 引擎全开！支持全屏打游戏挂机。');
+    if (signal.aborted) return;
+    log('引擎已启动');
     if (auto) log('🔁 已自动续跑上次的挂机状态');
-    else playDing();
 
     resumeVideo();
     scheduleAutoCollapse(); // 启动 1.5s 后自动收起为胶囊（用户展开过则不收）
   }
 
-  function stopEngine() {
+  async function stopEngine(persist = true) {
     if (!engineStarted) return;
     engineStarted = false;
-    Store.set({ engineRunning: false });
+    run.abort();
+    discState = null;
+    noVideoTimer = 0;
+    isJumping = isCoolingDown = false;
+    clearTimeout(autoCollapseTimer);
+    autoCollapseTimer = null;
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     updateEngineBtn();
+    if (persist) {
+      const stoppedRun = run;
+      let saved = false;
+      for (let attempt = 0; attempt < 2 && !saved; attempt++) {
+        saved = await Store.set({ engineRunning: false });
+        if (stoppedRun !== run) return;
+      }
+      if (!saved) {
+        log('⚠️ 本页已停止，状态保存失败。其他标签页可能仍在运行，请逐页检查，刷新后可能自动续跑。');
+        return;
+      }
+    }
     log('⏹ 引擎已停止');
   }
 
@@ -808,11 +511,20 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
   // ==================== 9. LLM 模块 ====================
 
   // 统一经 background 发请求（绕开页面 CSP/CORS，Key 不进页面）
-  async function llmChat(messages, temperature = 0.3) {
+  let requestSeq = 0;
+  async function llmChat(messages, temperature = 0.3, signal) {
+    if (signal?.aborted) return null;
+    const requestId = signal ? ++requestSeq : undefined;
+    const cancel = () => {
+      chrome.runtime.sendMessage({ type: 'LLM_CANCEL', requestId }).catch(() => {});
+    };
     try {
-      return await chrome.runtime.sendMessage({ type: 'LLM_CHAT', payload: { messages, temperature } });
+      signal?.addEventListener('abort', cancel, { once: true });
+      return await chrome.runtime.sendMessage({ type: 'LLM_CHAT', requestId, payload: { messages, temperature } });
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
+    } finally {
+      signal?.removeEventListener('abort', cancel);
     }
   }
 
@@ -1039,12 +751,6 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
       return;
     }
 
-    // 学习页内的章节测验（闯关）且开启闯关模式 → 完整流水线：自动交卷→重做错题→只爆破错题。
-    // /exam/ 考试页永不自动交卷、不穷举，只填答案留人工提交。
-    if (!isExamPage() && Store.get('gateOn', true)) {
-      return runGatePipeline();
-    }
-
     const questions = extractQuestions();
     if (questions.length === 0) {
       alert('未找到题目（.queContainer）。\n请确认当前页面是测评/考试页面，且试卷已加载完成。');
@@ -1062,497 +768,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     }, 500);
   }
 
-  // ==================== 9.5 闯关流水线（学习页章节测验）：交卷 → 重做错题 → 只爆破错题 ====================
-  // 思路取自 fuckuooc 的闯关模式三级策略：
-  //   LLM 投票作答 → 交卷 → 读每题判分 → 只重做错题（换提示+升温重采样）→ 仍不过 →
-  //   锁定已对的题，只对错题穷举候选（每次提交后按判分反馈锁定，对的题永不动）。
-  // 已对的题保持原答案，因此爆破不会把分数越刷越低——只会把 0 分题往对了改。
-
-  // 在试卷文档里找交卷按钮（排除"保存试卷"草稿按钮）
-  function findSubmitBtn() {
-    const d = getQuizDocument() || document;
-    const nodes = d.querySelectorAll('button, a.btn, input[type="button"], .exam-btn');
-    for (const el of nodes) {
-      const t = (el.innerText || el.value || '').trim();
-      if (!t || el.offsetHeight <= 0) continue;
-      if (t.includes('保存')) continue;
-      if (/提交|交卷/.test(t)) return el;
-    }
-    return null;
-  }
-
-  // layui 确认框（"确定提交吗"之类）出现时点它的主按钮
-  async function handleConfirmDialog() {
-    const dlg = Array.from(document.querySelectorAll('.layui-layer')).find((el) => {
-      if (el.classList.contains('layui-layer-shade') || el.offsetHeight <= 10) return false;
-      if (el.id === 'quizLayer' || el.querySelector('.ti-q-c')) return false;
-      return !!el.querySelector('.layui-layer-btn');
-    });
-    if (!dlg) return false;
-    const btn = dlg.querySelector('.layui-layer-btn .layui-layer-btn0')
-      || dlg.querySelector('.layui-layer-btn a, .layui-layer-btn button');
-    if (btn) { btn.click(); return true; }
-    return false;
-  }
-
-  // 交卷一次：点提交 → 处理确认框 → 检查智能验证。返回 'ok' | 'verify' | 'nosubmit'
-  async function submitPaper() {
-    const btn = findSubmitBtn();
-    if (!btn) return 'nosubmit';
-    clickHard(btn);
-    await wait(900);
-    if (await handleConfirmDialog()) await wait(1200);
-    if (verifyLayerVisible()) {
-      log('🛡️ 交卷触发智能验证，请手动完成验证后重试');
-      speak('请完成验证');
-      return 'verify';
-    }
-    await wait(800);
-    return 'ok';
-  }
-
-  // 读单题判分：红标=错；得分==满分=对；文本判对错；读不到=未知(null)
-  function readQuestionResult(container) {
-    const scores = container.querySelector('.scores');
-    if (!scores) return null;
-    const txt = scores.innerText || '';
-    if (scores.querySelector('.color-red')) return false;
-    if (/回答正确|答案正确|答对了|答对|正确/.test(txt)) return true;
-    if (/回答错误|答案错误|答错了|答错|不正确|错误/.test(txt)) return false;
-    const m = txt.match(/\d+\.?\d+/g);
-    if (m && m.length >= 2) return parseFloat(m[0]) === parseFloat(m[1]);
-    return null;
-  }
-
-  // 评估整卷：每题对错 + 站点失败弹窗
-  function assessPaper() {
-    const fresh = extractQuestions();
-    let right = 0, wrong = 0, unknown = 0;
-    const wrongQs = [];
-    for (const q of fresh) {
-      const r = readQuestionResult(q.el);
-      if (r === true) right++;
-      else if (r === false) { wrong++; wrongQs.push(q); }
-      else unknown++;
-    }
-    const dlgText = Array.from(document.querySelectorAll('.layui-layer'))
-      .filter((el) => !el.classList.contains('layui-layer-shade') && el.offsetHeight > 10)
-      .map((el) => el.innerText || '').join(' ');
-    const failDialog = /请重新提交|重新提交测验|未通过|不及格|回答错误/.test(dlgText);
-    return {
-      pass: right > 0 && wrong === 0 && unknown === 0 && !failDialog,
-      failDialog, wrongQs, right, wrong, unknown, total: fresh.length
-    };
-  }
-
-  // DOM 可能被站点重渲染，按题号重新收集题目
-  function collectQuestionByIndex(index) {
-    return extractQuestions().find((q) => q.index === index) || null;
-  }
-
-  // 清掉一道多选题的已勾选项（radio 由下一次选择自然顶掉，无需清）
-  function clearQuestionSelections(q) {
-    q.options.forEach((opt) => {
-      const inp = opt.input;
-      if (inp && inp.checked && inp.type === 'checkbox') {
-        (inp.closest('label') || inp.parentElement || inp).click();
-        inp.dispatchEvent(new Event('input', { bubbles: true }));
-        inp.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-    });
-  }
-
-  function buildRetryPrompt(wrongQs, prevByIndex) {
-    let prompt = '下面这些选择题之前的答案被判定为错误，请重新作答，给出的答案不要与之前的相同。\n';
-    prompt += '每题直接给出答案选项字母，多选题用逗号分隔，不要解释。\n\n';
-    wrongQs.forEach((q) => {
-      const prev = (prevByIndex[q.index] || []).join('、') || '未知';
-      prompt += `第${q.index}题 [${q.type}]（之前的错误答案：${prev}）\n`;
-      prompt += `题目：${q.question}\n`;
-      q.options.forEach((o) => { prompt += `${o.label}. ${o.text}\n`; });
-      prompt += '\n';
-    });
-    prompt += '请按格式返回：\n1. A\n2. B,C\n...';
-    return prompt;
-  }
-
-  // 重做错题：换提示 + 提高温度重采样，只改错题，已对的题不动
-  async function redoWrongQuestions(wrongQs, prevByIndex) {
-    const maxIndex = Math.max(...wrongQs.map((q) => q.index));
-    const prompt = buildRetryPrompt(wrongQs, prevByIndex);
-    const answers = await llmVoteAnswers(prompt, maxIndex, 0.5, '重做');
-    if (!answers) {
-      log('❌ LLM 重做采样全部失败，请检查 API 配置');
-      return false;
-    }
-    let applied = 0;
-    for (const q of wrongQs) {
-      const ans = answers[q.index - 1];
-      if (!ans || !ans.length) continue;
-      const fresh = collectQuestionByIndex(q.index);
-      if (!fresh) continue;
-      clearQuestionSelections(fresh);
-      fillAnswers([fresh], [ans]);
-      applied++;
-      log(`🔁 第${q.index}题改答 ${ans.join(',')}`);
-    }
-    return applied > 0;
-  }
-
-  // 多选题候选组合顺序：子集大小 2→3→…→n，最后才是单元素（多选答案通常≥2个）
-  function multiCombos(n) {
-    const out = [];
-    for (let size = 2; size <= n; size++) {
-      const rec = (start, cur) => {
-        if (cur.length === size) { out.push(cur.slice()); return; }
-        for (let i = start; i < n; i++) { cur.push(i); rec(i + 1, cur); cur.pop(); }
-      };
-      rec(0, []);
-    }
-    for (let i = 0; i < n; i++) out.push([i]);
-    return out;
-  }
-
-  function lettersToIndices(q, letters) {
-    const idx = [];
-    (letters || []).forEach((L) => {
-      let opt = q.options.find((o) => o.value === L)
-        || q.options.find((o) => (o.label || '').toUpperCase() === String(L).toUpperCase());
-      if (!opt) opt = q.options[String(L).charCodeAt(0) - 65];
-      const i = opt ? q.options.indexOf(opt) : -1;
-      if (i >= 0) idx.push(i);
-    });
-    return idx;
-  }
-
-  function maskFromIndices(indices) {
-    let mask = 0;
-    indices.forEach((i) => { mask |= (1 << i); });
-    return mask;
-  }
-
-  // 🔨 只爆破错题：对的题锁死不动，逐道错题穷举候选，每次提交后按判分锁定正确组合。
-  // 返回整卷是否全部答对。
-  async function bruteWrongQuestions(initialWrong) {
-    const MAX_SUBMITS = 60;
-    let submits = 0;
-    const wrong = initialWrong.slice();
-
-    while (wrong.length && submits < MAX_SUBMITS) {
-      const q = wrong.shift();
-      let solved = false;
-      const fresh0 = collectQuestionByIndex(q.index);
-      if (!fresh0) continue;
-      const n = fresh0.options.length;
-      const combos = fresh0.isRadio
-        ? Array.from({ length: n }, (_, i) => [i])
-        : multiCombos(n);
-      const prevIdx = lettersToIndices(q, q.prevAnswer);
-
-      for (const combo of combos) {
-        if (submits >= MAX_SUBMITS) { log('⛔ 爆破提交次数达到上限，停止'); break; }
-        if (verifyLayerVisible()) {
-          log('🛡️ 触发智能验证，停止爆破，请手动处理');
-          speak('请完成验证');
-          return false;
-        }
-        // 跳过已判错的组合
-        if (combo.length === prevIdx.length && combo.every((v, i) => v === prevIdx[i])) continue;
-
-        const cur = collectQuestionByIndex(q.index);
-        if (!cur) break;
-        const curInputs = cur.options.map((o) => o.input);
-        applyMask(curInputs, maskFromIndices(combo));
-        await wait(250);
-
-        const how = await submitPaper();
-        if (how === 'nosubmit') { log('❌ 找不到交卷按钮，停止爆破'); return false; }
-        if (how === 'verify') return false;
-        submits++;
-        await wait(600);
-
-        const after = collectQuestionByIndex(q.index);
-        const r = after ? readQuestionResult(after.el) : null;
-        if (r === true) {
-          const ls = combo.map((i) => (cur.options[i] ? (cur.options[i].label || String.fromCharCode(65 + i)) : String.fromCharCode(65 + i))).join(',');
-          log(`🔨 第${q.index}题爆破成功（${ls}），已锁定`);
-          solved = true;
-          const st = assessPaper();
-          if (st.pass) return true;
-          break;
-        }
-        if (r === null) {
-          log(`⚠️ 第${q.index}题读不到判分反馈，无法继续爆破（可能该卷不显示单题得分），请人工处理`);
-          solved = null;
-          break;
-        }
-        // r === false → 换下一个组合
-      }
-      if (solved === false) log(`❌ 第${q.index}题穷尽候选仍未答对，跳过`);
-    }
-
-    const fin = assessPaper();
-    log(`🧮 爆破结束：共提交 ${submits} 次，当前对 ${fin.right} / 错 ${fin.wrong} / 未知 ${fin.unknown}`);
-    return fin.pass;
-  }
-
-  // 🚧 主流程：LLM投票作答 → 自动交卷 → 未通过则 LLM 只重做错题 → 仍不过 → 只爆破错题
-  async function runGatePipeline() {
-    // ⚡ 接口直答前置尝试：getTaskPaper/commit 直答（任何失败自动回退页面流程）
-    if (Store.get('apiDirectOn', true)) {
-      try {
-        const api = await apiExamSolve();
-        if (api) {
-          log(`⚡ 接口直答完成：确认 ${api.right}/${api.total} 题，提交 ${api.commits} 次，刷新页面同步状态...`);
-          speak('接口直答完成');
-          setTimeout(() => location.reload(), 1500);
-          return;
-        }
-        log('↩️ 接口直答不可用，回退页面答题流程');
-      } catch (e) {
-        log('↩️ 接口直答异常（' + (e.message || e) + '），回退页面答题流程');
-      }
-    }
-
-    const questions = extractQuestions();
-    if (!questions.length) {
-      alert('未找到题目（.queContainer）。\n请确认当前是章节测验页面，且试卷已加载完成。');
-      return;
-    }
-
-    log(`🚧 闯关模式启动：共 ${questions.length} 题，LLM 投票作答中...`);
-    const firstAnswers = await callLLMExam(questions);
-    if (!firstAnswers) return;
-    fillAnswers(questions, firstAnswers);
-    const prevByIndex = {};
-    questions.forEach((q, i) => { prevByIndex[q.index] = firstAnswers[i] || []; });
-
-    // 第一次交卷
-    log('📮 自动交卷...');
-    let how = await submitPaper();
-    if (how === 'nosubmit') {
-      log('❌ 未找到交卷按钮，请手动提交；未通过时可再点「开始答题」进入重做/爆破流程');
-      setTimeout(() => alert('未找到"提交试卷"按钮，请手动提交。'), 400);
-      return;
-    }
-    if (how === 'verify') return;
-
-    for (let round = 1; round <= 2; round++) {
-      await wait(1200);
-      const st = assessPaper();
-
-      if (st.pass) {
-        log('🎉 闯关成功（LLM 路径）！');
-        speak('闯关成功');
-        return;
-      }
-      if (!st.wrongQs.length) {
-        if (st.unknown === st.total && !st.failDialog) {
-          log('⚠️ 读不到判分反馈，可能未真正交卷（或该卷不显示单题得分），请人工确认');
-          return;
-        }
-        log('🎉 闯关成功（LLM 路径）！');
-        speak('闯关成功');
-        return;
-      }
-      log(`📊 提交结果：对 ${st.right} / 错 ${st.wrong} / 未知 ${st.unknown}${st.failDialog ? '（站点提示未通过）' : ''}`);
-
-      if (round === 1) {
-        log(`🔁 重做 ${st.wrongQs.length} 道错题（换提示 + 升温重采样，已对的 ${st.right} 题不动）...`);
-        st.wrongQs.forEach((wq) => { wq.prevAnswer = prevByIndex[wq.index] || []; });
-        if (!(await redoWrongQuestions(st.wrongQs, prevByIndex))) return;
-        how = await submitPaper();
-        if (how !== 'ok') return;
-      } else {
-        // 两轮 LLM 后仍未通过 → 只爆破错题
-        log(`🔨 只爆破错题：锁定已对的 ${st.right} 题，仅对 ${st.wrongQs.length} 道错题穷举（每次提交按判分锁定）`);
-        st.wrongQs.forEach((wq) => { wq.prevAnswer = prevByIndex[wq.index] || []; });
-        const pass = await bruteWrongQuestions(st.wrongQs);
-        if (pass) {
-          log('🎉 闯关成功（爆破路径）！');
-          speak('闯关成功');
-        } else {
-          speak('闯关结束，请人工复核');
-        }
-        return;
-      }
-    }
-  }
-
-  // ==================== 9.8 实验性直连接口（课程 Web 会话） ====================
-  // 凭据：默认走页面自身 Cookie（同源 fetch 自动携带）；可选在设置页填入手机 App
-  // 抓包的 Bearer Token，请求时会附加 Android 客户端头。所有失败路径都回退页面流程。
-
-  const UOOC_API = {
-    extraHeaders() {
-      const token = Store.get('appToken', '');
-      const h = {};
-      if (token) {
-        h['Authorization'] = 'Bearer ' + token;
-        h['sourceFlag'] = 'android';
-        h['versionFlag'] = 'v2.0.3';
-        h['productFlag'] = 'OnePlus PJA110 13';
-        h['machineFlag'] = '';
-        h['xgTokenFlag'] = '';
-      }
-      return h;
-    },
-    cid() {
-      const m = location.href.match(/index#\/(\d+)\//) || location.href.match(/[?&#]cid=(\d+)/)
-        // 旧版讨论详情 hash：#/discuss/<tid>/<cid>/discussDetail（第二段是课程号）
-        || location.hash.match(/^#\/discuss\/[^/]+\/(\d+)\//);
-      if (m) { this._cid = m[1]; return m[1]; }
-      // hash 切到 #/discuss 等无课程号的讨论视图时，回退最近一次已知课程号：
-      // 否则去重键会在真实课程号与 'default' 之间漂移，导致同一帖子被反复回复
-      return this._cid || null;
-    },
-    rememberCid(v) {
-      if (v) this._cid = String(v);
-    },
-    async getJSON(path, params) {
-      const qs = new URLSearchParams(params || {}).toString();
-      const resp = await fetch(path + (qs ? '?' + qs : ''), { credentials: 'same-origin', headers: this.extraHeaders() });
-      return resp.json().catch(() => null);
-    },
-    async postForm(path, params) {
-      const resp = await fetch(path, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, this.extraHeaders()),
-        body: new URLSearchParams(params).toString()
-      });
-      return resp.json().catch(() => null);
-    },
-    async getCourseLearn(cid) {
-      const j = await this.getJSON('/home/learn/getCourseLearn', { cid });
-      return j && j.data ? j.data : null;
-    },
-    async getUnitLearn(cid, chapterId, sectionId, catalogId) {
-      const j = await this.getJSON('/home/learn/getUnitLearn', {
-        cid, chapter_id: chapterId, section_id: sectionId, catalog_id: catalogId
-      });
-      return j && Array.isArray(j.data) ? j.data : null;
-    },
-    async getTaskPaper(tid) {
-      const j = await this.getJSON('/exam/getTaskPaper', { tid });
-      const qs = j && j.data && Array.isArray(j.data.questions) ? j.data.questions : null;
-      return qs && qs.length ? qs : null;
-    },
-    async commit(cid, tid, answers) {
-      return this.postForm('/exam/commit', { cid, tid, data: JSON.stringify(answers) });
-    }
-  };
-
-  // ⚡ 接口直答：getTaskPaper 取卷 → 泄漏答案/LLM 投票 → commit 逐题判分 →
-  // 错题接口级穷举 → 整卷提交。任何一步失败返回 null，闯关流水线回退页面流程。
-  // ⚠️ 仅用于学习页章节测验；/exam/ 考试页永不调用。
-  function buildApiPrompt(paper) {
-    let p = '请回答以下选择题，每题直接给出答案选项字母（如 A、B、C、D 或 A,B），不需要解释。\n\n';
-    paper.forEach((q, i) => {
-      p += `第${i + 1}题\n`;
-      Object.keys(q.options || {}).forEach((k, j) => {
-        p += `${String.fromCharCode(65 + j)}. ${String(q.options[k]).replace(/<[^>]*>/g, '').trim()}\n`;
-      });
-      p += '\n';
-    });
-    p += '请按格式返回：\n1. A\n2. B,C\n...';
-    return p;
-  }
-
-  async function apiExamSolve() {
-    const cid = UOOC_API.cid();
-    if (!cid) return null;
-
-    let tid = (location.href.match(/[?&#]tid=(\d+)/) || [])[1] || null;
-    let paper = tid ? await UOOC_API.getTaskPaper(tid) : null;
-    if (!paper) {
-      // 从章节上下文定位当前未完成测验的 task_id
-      const learn = await UOOC_API.getCourseLearn(cid);
-      if (!learn || !learn.catalog_id) return null;
-      const units = await UOOC_API.getUnitLearn(cid, learn.chapter_id, learn.section_id, learn.catalog_id);
-      const task = (units || []).find((u) => u.task_id && u.task_id != 0);
-      if (!task) return null;
-      tid = String(task.task_id);
-      paper = await UOOC_API.getTaskPaper(tid);
-    }
-    if (!paper || !paper.length) return null;
-    log(`⚡ 接口直答：取到试卷 ${paper.length} 题（tid=${tid}）`);
-
-    const keysOf = (q) => Object.keys(q.options || {});
-    const keyOfLetter = (q, L) => {
-      const keys = keysOf(q);
-      return keys[(L || 'A').charCodeAt(0) - 65] || keys[0];
-    };
-    const isSingle = (q) => q.type === 10 || keysOf(q).length <= 2;
-
-    // 首轮答案：泄漏字段优先，缺的用 LLM 投票补
-    let answers = paper.map((q) => {
-      const leak = q.answer || q.right || q.correct;
-      return leak ? (Array.isArray(leak) ? leak : [leak]) : null;
-    });
-    if (answers.some((a) => !a)) {
-      const voted = await llmVoteAnswers(buildApiPrompt(paper), paper.length, 0.3, '接口直答');
-      if (voted) {
-        answers = answers.map((a, i) =>
-          a || (voted[i] ? voted[i].map((L) => keyOfLetter(paper[i], L)) : null));
-      }
-    }
-
-    const MAX_COMMITS = 200;
-    let commits = 0;
-    const scoreOf = async (q, ans) => {
-      commits++;
-      const j = await UOOC_API.commit(cid, tid, [{ qid: q.id, answer: ans }]);
-      await wait(100);
-      return j && j.data && j.data.score != null ? j.data.score : null;
-    };
-
-    let right = 0;
-    const finalAnswers = [];
-    for (let i = 0; i < paper.length; i++) {
-      const q = paper[i];
-      let ans = answers[i] || [];
-
-      // 首验：判分接口不可读就直接放弃接口直答（回退页面流程）
-      if (ans.length && commits < MAX_COMMITS) {
-        const s = await scoreOf(q, ans);
-        if (s === null) {
-          log('⚠️ 接口未返回判分字段，接口直答不可用');
-          return null;
-        }
-        if (s !== 0) { right++; finalAnswers.push({ qid: q.id, answer: ans }); continue; }
-      }
-
-      // 错题/未作答：接口级穷举（单选逐项；多选按子集大小 2→3→…→1）
-      const keys = keysOf(q);
-      const combos = isSingle(q)
-        ? keys.map((k) => [k])
-        : multiCombos(keys.length).map((idx) => idx.map((x) => keys[x]));
-      let solved = false;
-      for (const cand of combos) {
-        if (commits >= MAX_COMMITS) break;
-        const s = await scoreOf(q, cand);
-        if (s !== null && s !== 0) {
-          log(`⚡ 第${i + 1}题接口穷举命中（${cand.join('')}）`);
-          ans = cand; right++; solved = true;
-          break;
-        }
-      }
-      if (!solved) log(`⚠️ 第${i + 1}题未能穷举命中，保留当前作答`);
-      finalAnswers.push({ qid: q.id, answer: ans });
-    }
-
-    if (commits >= MAX_COMMITS) log('⛔ 接口提交达到上限，直接整卷提交当前答案');
-    commits++;
-    await UOOC_API.commit(cid, tid, finalAnswers);
-    return { right, total: paper.length, commits };
-  }
-
-  // ==================== 9.9 讨论区：AI 生成回复并自动发帖 ====================
-
-  // 🔍 网络追踪（诊断用）：句柄由 background 以 world:MAIN 注入到所有 frame
-  //（见 background uoocNetHook），记录讨论相关请求，探针 debug.net 里会回传。
-  // 用途：把真实接口 URL/字段打出来；若页面世界注入受限，后续可据此改纯 fetch 直发。
+  // ==================== 讨论区回复 ====================
+  let lastDiscussionCourse = '';
 
   // content script 在隔离世界访问不到页面 angular/DIR_EDITORS，
   // 通过 background 的 chrome.scripting(world:'MAIN') 在页面世界执行。
@@ -1677,7 +894,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
       }
       try { sessionStorage.setItem('uoocDiscReload', JSON.stringify({ tid, at: Date.now() })); } catch (e) { /* 忽略 */ }
       log('🔄 讨论详情无法自动返回，刷新页面继续（已完成记录已保存）');
-      setTimeout(() => location.reload(), 400);
+      const state = discState;
+      setTimeout(() => { if (state && state === discState) location.reload(); }, 400);
       return;
     }
     if (route.domInline) reopenDiscussionResource();
@@ -1688,7 +906,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
   // ⚠️ key 必须是稳定的课程号：调用方传入当轮已知最准的 cid（route.cid / scope.course_id 兜底）。
   // v3.1.4 曾因 hash 切到 #/discuss 后 cid 解析失效，读写键在课程号与 'default' 间漂移，去重失效。
   function discRepliedKey(cid) {
-    return String(cid || UOOC_API.cid() || 'default');
+    return String(cid || lastDiscussionCourse || 'default');
   }
   function discRepliedGet(cid) {
     const all = Store.get('discReplied', {}) || {};
@@ -1723,7 +941,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     };
   }
 
-  async function genDiscussionReply(title, content, replies) {
+  async function genDiscussionReply(title, content, replies, signal) {
     const sys = [
       '你是一名认真参与在线课程讨论的学生。',
       '根据帖子题目和正文，写一条有价值、具体、自然的中文回复。',
@@ -1740,7 +958,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     const res = await llmChat([
       { role: 'system', content: sys },
       { role: 'user', content: user }
-    ], 0.7);
+    ], 0.7, signal);
+    if (signal.aborted) return null;
     if (!res || !res.ok) {
       log('🤖 LLM 调用失败：' + ((res && (res.error || 'HTTP ' + res.status)) || '未知错误'));
       return null;
@@ -1762,6 +981,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
   let lastLearnHash = '';
 
   async function discussionTick(route) {
+    if (!engineStarted || !isCoursePage()) return;
     // ⏳ 发帖冷却（成功发帖后 5 分钟）：站点有发帖频率限制。
     // 冷却期内不进入发帖流程：置 skip 让主循环按普通无视频资源跨越（约 6 秒后自动跳下一节）。
     if (discCooldownLeftMs() > 0) {
@@ -1779,7 +999,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     if (!discState.entered) {
       discState.entered = true;
       discState.firstSeenAt = Date.now(); // 渲染超时从真正开始处理起算（冷却期创建的占位状态不算）
-      log('💬 进入讨论区：AI 将为未回复的帖子自动生成并发帖');
+      log('💬 进入讨论区：AI 将起草回复，确认后发布');
     }
     if (discState.busy || discState.done || discState.skip) return;
     if (Date.now() < discState.coolUntil) return; // 回帖间隔冷却
@@ -1792,9 +1012,13 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
       return;
     }
 
-    discState.busy = true;
+    const state = discState;
+    const active = () => state === discState && engineStarted && isCoursePage()
+      && Store.get('discussionOn', true) && Store.get('llmEnabled', false);
+    state.busy = true;
     try {
       const probe = await pageEval('probe');
+      if (!active()) return;
       if (!probe || probe.__err) throw new Error((probe && probe.__err) || '页面探针失败');
 
       // 详情视图：回帖
@@ -1802,8 +1026,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
         const { tid, title, content, courseId } = probe.detail;
         // cid 三级兜底：hash 路由 → 页面 scope 的 course_id → 最近已知课程号。
         // 不再依赖"当前 hash 恰好含课程号"，避免去重键漂移。
-        const cid = route.cid || courseId || UOOC_API.cid() || '';
-        UOOC_API.rememberCid(cid);
+        const cid = route.cid || courseId || lastDiscussionCourse || '';
+        if (cid) lastDiscussionCourse = cid;
         const replied = discRepliedGet(cid);
         // 学习页内嵌讨论有两种形态：资源本身就是单个帖子（无列表），
         // 或列表点进来的详情（列表可能残留在 DOM）。前者处理完要直接放行引擎走下一节。
@@ -1853,15 +1077,25 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
         discState.contentWait = null;
         discVisitTried.set(tid, priorTries + 1); // 提交前记次：失败也不从本轮会话移除
         log(`💬 正在回复帖子：${(title || tid).slice(0, 24)}`);
-        const reply = await genDiscussionReply(title, content, probe.detail.replies);
+        const reply = await genDiscussionReply(title, content, probe.detail.replies, run.signal);
+        if (!active()) return;
         if (!reply) throw new Error('LLM 未返回回复内容');
+        if (!window.confirm('将向「' + (title || tid) + '」发布以下回复：\n\n' + reply + '\n\n确认发布？')) {
+          log('已取消发布。引擎将停止，便于手动处理。');
+          await stopEngine();
+          return;
+        }
+        if (!active()) return;
         const res = await pageEval('submit', [cid, tid, reply]);
         if (!res || res.__err) throw new Error((res && res.__err) || '发帖失败');
         discRepliedAdd(cid, tid);
         setDiscPostCooldown(); // 5 分钟发帖冷却：防站点发帖频率限制
-        discCooldownNotedHash = location.hash; // 本资源刚提示过发布成功，冷却提示从下一个讨论资源起
+        // 已发出的请求无法撤回。保留成功记录，但不能再驱动旧页面。
+        if (!active()) return;
+        discCooldownNotedHash = location.hash;
         discState.coolUntil = Date.now() + 8000 + Math.floor(Math.random() * 12000);
         await wait(1200);
+        if (!active()) return;
         if (listBacked) {
           log(`✅ 讨论回复已发布（${tid}），返回列表（进入 5 分钟发帖冷却）`);
           returnToDiscussionList(tid, route);
@@ -1875,8 +1109,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
 
       // 列表视图：找下一个未回帖并进入
       if (probe.list && probe.list.length) {
-        const cid = route.cid || (probe.detail && probe.detail.courseId) || UOOC_API.cid() || '';
-        UOOC_API.rememberCid(cid);
+        const cid = route.cid || (probe.detail && probe.detail.courseId) || lastDiscussionCourse || '';
+        if (cid) lastDiscussionCourse = cid;
         const replied = discRepliedGet(cid);
         const next = probe.list.find((it) =>
           it.tid && !replied.includes(it.tid)
@@ -1907,26 +1141,23 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
           msg += '（发现回复按钮: ' + probe.debug.replyBtns.join(' ;; ').slice(0, 120) + '）';
         }
         log(msg);
-        const net = (probe.debug && probe.debug.net) || [];
-        if (net.length) {
-          log('🔍 近期请求: ' + net.map((r) => r.m + ' ' + r.u).join(' ;; ').slice(0, 180));
-        }
       }
       if (discState.firstSeenAt && Date.now() - discState.firstSeenAt > 90000) {
         discState.done = true;
         log('❌ 讨论内容 90 秒内未渲染，放行引擎继续（可稍后重新进入讨论区重试）');
       }
     } catch (e) {
+      if (!active()) return;
       discState.failCount++;
       log('⚠️ 讨论区处理失败（' + (e.message || e) + '）');
       if (discState.failCount >= 6) {
         discState.done = true;
-        log('❌ 讨论区连续失败，本资源不再自动发帖（重新进入讨论区可重试）');
+        log('❌ 讨论区连续失败，本资源不再生成回复（重新进入讨论区可重试）');
       } else {
         discState.coolUntil = Date.now() + 5000;
       }
     } finally {
-      discState.busy = false;
+      state.busy = false;
     }
   }
 
@@ -2324,7 +1555,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
             </div>
             <div id="uooc-helper-rows">
               <div class="uooc-sec-head"><span class="uooc-sec-title">视频助手</span></div>
-              <label class="uooc-setting" title="自动播放并拦截站点暂停（空格键切换）">
+              <label class="uooc-setting" title="自动播放（空格键切换）">
                 <span class="uooc-setting-text"><span class="uooc-setting-title">播放托管</span><span class="uooc-setting-desc">自动接管视频播放</span></span>
                 <input type="checkbox" id="uooc-play-on">
                 <span class="uooc-switch"></span>
@@ -2352,8 +1583,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
                 <input type="checkbox" id="uooc-continue-on">
                 <span class="uooc-switch"></span>
               </label>
-              <label class="uooc-setting" title="视频弹窗小题自动作答（内存嗅探 → LLM采样投票 → 穷举兜底）">
-                <span class="uooc-setting-text"><span class="uooc-setting-title">弹窗秒答</span><span class="uooc-setting-desc">自动处理视频小题</span></span>
+              <label class="uooc-setting" title="视频弹出题目时提醒手动处理">
+                <span class="uooc-setting-text"><span class="uooc-setting-title">弹窗提醒</span><span class="uooc-setting-desc">提醒手动处理</span></span>
                 <input type="checkbox" id="uooc-popup-on">
                 <span class="uooc-switch"></span>
               </label>
@@ -2369,13 +1600,8 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
                   <input type="checkbox" id="uooc-llm-on">
                   <span class="uooc-switch"></span>
                 </label>
-                <label class="uooc-setting" title="学习页章节测验自动交卷：重做错题 + 只爆破错题（/exam/考试页不受影响，永不自动交卷）">
-                  <span class="uooc-setting-text"><span class="uooc-setting-title">闯关模式</span><span class="uooc-setting-desc">只重做 / 爆破错题</span></span>
-                  <input type="checkbox" id="uooc-gate-on">
-                  <span class="uooc-switch"></span>
-                </label>
-                <label class="uooc-setting" title="引擎运行且处于课程讨论视图时，AI 生成回复并自动发帖（需要 LLM 答题已开启）">
-                  <span class="uooc-setting-text"><span class="uooc-setting-title">讨论区发帖</span><span class="uooc-setting-desc">AI 生成回复并自动发帖</span></span>
+                <label class="uooc-setting" title="引擎运行且处于课程讨论视图时，AI 起草回复，确认后发布（需要 LLM 答题已开启）">
+                  <span class="uooc-setting-text"><span class="uooc-setting-title">讨论区发帖</span><span class="uooc-setting-desc">AI 起草回复，确认后发布</span></span>
                   <input type="checkbox" id="uooc-disc-on">
                   <span class="uooc-switch"></span>
                 </label>
@@ -2400,7 +1626,6 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     const panel = document.getElementById('uooc-video-panel');
     const ball = document.getElementById('uooc-min-ball');
     const dragBar = document.getElementById('uooc-drag-bar');
-    const startBtn = document.getElementById('uooc-start-btn');
 
     // ---- 事件绑定 ----
     // 所有绑定经过 on() 容错：任一元素缺失只跳过该绑定并告警，
@@ -2420,8 +1645,11 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     });
 
     on('uooc-unlock-btn', () => {
-      finishPopupQuiz(document.querySelector('#quizLayer, .smallTest-view'));
-      log('🧹 已清理遮罩、解锁页面并尝试恢复播放');
+      if (!isCoursePage() || verifyLayerVisible() || popupVisible(document.querySelector(QUIZ_SEL))) {
+        log('请先手动处理当前弹窗');
+        return;
+      }
+      cleanOrphanShade();
     });
 
     on('uooc-start-btn', () => (engineStarted ? stopEngine() : safeStartEngine(false)));
@@ -2435,41 +1663,29 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     // ⚠️ 必须逐个容错：任何 id 在面板 HTML 里缺失时，getElementById 返回 null，
     // 若直接 el.addEventListener 会抛异常并中断 buildPanel —— 后续所有绑定
     // （拖拽/胶囊/最小化/答题按钮）会集体消失。v3.1.1~3.1.2 胶囊打不开即此原因。
-    const bindToggle = (id, key, onChange) => {
+    const bindToggle = (id, key) => {
       const el = document.getElementById(id);
       if (!el) {
         console.warn('[UOOC助手Pro] 面板缺少控件 #' + id + '，跳过绑定');
         return;
       }
       el.addEventListener('change', async (e) => {
-        await Store.set({ [key]: e.target.checked });
-        if (onChange) onChange(e.target.checked);
+        if (!(await Store.set({ [key]: e.target.checked }))) log('⚠️ 设置未保存，请重试');
       });
     };
-    bindToggle('uooc-rate-on', 'rateOn', (on) => {
-      const v = currentVideo();
-      if (!on && v) v.playbackRate = 1;
-    });
-    bindToggle('uooc-mute-on', 'muteOn', (on) => {
-      const v = currentVideo();
-      if (!on && v) { v.muted = false; }
-    });
-    bindToggle('uooc-play-on', 'playOn', (on) => {
-      if (on) resumeVideo();
-    });
+    bindToggle('uooc-rate-on', 'rateOn');
+    bindToggle('uooc-mute-on', 'muteOn');
+    bindToggle('uooc-play-on', 'playOn');
     bindToggle('uooc-continue-on', 'continueOn');
-    bindToggle('uooc-popup-on', 'popupSolveOn');
-    bindToggle('uooc-gate-on', 'gateOn');
+    bindToggle('uooc-popup-on', 'popupReminderOn');
     bindToggle('uooc-disc-on', 'discussionOn');
 
     on('uooc-rate-value', (e) => {
       Store.set({ rateValue: Number(e.target.value) || 2 });
-      const v = currentVideo();
-      if (v && Store.get('rateOn', true)) v.playbackRate = Number(e.target.value) || 2;
     }, 'change');
 
     on('uooc-llm-on', async (e) => {
-      await Store.set({ llmEnabled: e.target.checked });
+      if (!(await Store.set({ llmEnabled: e.target.checked }))) { log('⚠️ 设置未保存，请重试'); return; }
       log('🤖 LLM答题 ' + (e.target.checked ? '已启用' : '已禁用'));
       if (e.target.checked) {
         const c = Store.get('llmConfig', null);
@@ -2589,7 +1805,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
         ball.style.left = nl + 'px';
         ball.style.top = nt + 'px';
       });
-      const onBallUp = (e) => {
+      const onBallUp = () => {
         if (!ballDrag) return;
         const moved = ballDrag.moved;
         ballDrag = null;
@@ -2618,7 +1834,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     // ---- 学习页顶部停靠：入口进站点标题栏（.learn-head 中间空位），面板改下拉 ----
     // 考试页不参与停靠（保留悬浮面板 + 胶囊的既有形态）。
     // 站点是 Angular 渲染，标题栏可能晚于脚本就绪、也可能被重渲染抹掉，故常驻看门狗自愈。
-    if (!isExamPage()) {
+    if (isCoursePage()) {
       tryDock();
       setInterval(() => {
         try {
@@ -2645,8 +1861,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
       'uooc-mute-on': ['muteOn', true],
       'uooc-play-on': ['playOn', true],
       'uooc-continue-on': ['continueOn', true],
-      'uooc-popup-on': ['popupSolveOn', true],
-      'uooc-gate-on': ['gateOn', true],
+      'uooc-popup-on': ['popupReminderOn', true],
       'uooc-disc-on': ['discussionOn', true],
       'uooc-llm-on': ['llmEnabled', false]
     };
@@ -2672,8 +1887,9 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
 
   function bindKeyboardEvents() {
     document.addEventListener('keydown', (event) => {
+      if (!isCoursePage() || event.defaultPrevented) return;
       const t = event.target;
-      if (t && (/(INPUT|TEXTAREA|SELECT)/.test(t.tagName) || t.isContentEditable)) return;
+      if (t && (/(INPUT|TEXTAREA|SELECT|BUTTON)/.test(t.tagName) || t.isContentEditable)) return;
 
       const video = document.getElementById('player_html5_api') || currentVideo();
       if (!video) return;
@@ -2703,9 +1919,10 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
           break;
         case ' ':
           event.preventDefault();
-          // 空格切换"自动播"：勾上=继续播放，取消=暂停
-          const playCb = document.getElementById('uooc-play-on');
-          if (playCb) playCb.click();
+          if (event.repeat) return;
+          const play = video.paused;
+          Store.set({ playOn: play });
+          setPlayback(play, video);
           break;
       }
     });
@@ -2713,27 +1930,34 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
 
   // ==================== 13. 主循环（800ms 神经中枢） ====================
 
-  setInterval(() => {
+  function mainTick() {
+    if (!isCoursePage()) return;
     try {
-      const solvePopup = engineStarted || Store.get('popupSolveOn', true);
 
-      // 第零优先级之外：视频偏好保活（手动模式也生效：倍速/静音/守护）
+      // 无论引擎是否启用，均保留手动视频偏好。
       const video = currentVideo();
       if (video) applyVideoPrefs(video);
-
-      if (isCoolingDown) return;
+      // 手动视频偏好独立于引擎。停止后不再调度任何自动任务。
+      if (run.signal.aborted || isCoolingDown) return;
 
       // 🛡️ 智能验证弹层（阿里云验证码等）在屏时冻结一切自动动作：
-      // 不答题、不清遮罩——误杀验证层会导致整页无法交卷
       if (verifyLayerVisible()) {
         if (!isVerifyAlarmed) {
           isVerifyAlarmed = true;
-          log('🛡️ 检测到智能验证弹窗，已暂停自动作答与清理，请手动完成验证');
+          log('🛡️ 检测到智能验证弹窗，已暂停自动操作，请手动完成验证');
           speak('请完成验证');
         }
         return;
       }
       isVerifyAlarmed = false;
+
+      const visibleQuiz = popupVisible(document.querySelector(QUIZ_SEL));
+      if (visibleQuiz && !wasPopActive && Store.get('popupReminderOn', true)) {
+        log('请手动完成视频小题，扩展将等待弹窗关闭。');
+        speak('请手动完成视频小题');
+      }
+      wasPopActive = visibleQuiz;
+      if (visibleQuiz) return;
 
       // 💬 讨论区接管：引擎运行 + 「讨论区发帖」开关开启时，AI 发帖流程独占本循环。
       // 识别同时覆盖两种场景：course 页的 #/discuss 系列 hash 路由，以及学习页里
@@ -2755,68 +1979,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
       }
       if (!disc.active && location.hash) lastLearnHash = location.hash; // 记录学习视图 hash，讨论完成后返回
 
-      // ------------------------------------------
-      // 第零优先级：弹窗判定与主循环避让
-      // ------------------------------------------
-      const popBox = document.querySelector(QUIZ_SEL);
-      let isPopActive = false;
-
-      if (popBox) {
-        const hasSubmitBtn = !!quizSubmitBtn(popBox);
-        const hasQuestion = !!popBox.querySelector('.ti-q-c');
-        const hasInputs = quizInputs(popBox).length > 0;
-
-        if (hasQuestion || hasSubmitBtn || hasInputs) {
-          // ✅ 货真价实的题目 —— 绝对不许动它！
-          // （不能用 "div[uooc-video] 的 source 取不到" 当幽灵判据：
-          //   弹窗小题弹出时 source 恰好取不到，真小测会被误当成幽灵弹窗。）
-          popBox.dataset.ghostSince = '';
-          if (popBox.dataset.solved === 'true') popBox.dataset.solved = '';
-        } else {
-          // 🕐 既没题目、又没按钮、又没选项 —— 才是空壳。给 4 秒宽限避开 DOM 构建瞬间
-          if (!popBox.dataset.ghostSince) {
-            popBox.dataset.ghostSince = String(Date.now());
-          } else if (Date.now() - Number(popBox.dataset.ghostSince) > 4000
-                     && popBox.dataset.solved !== 'true') {
-            popBox.dataset.solved = 'true';
-            log('👻 斩杀空壳幽灵弹窗，释放主循环！');
-            closeQuizLayer(popBox);
-          }
-        }
-
-        isPopActive = popupVisible(popBox) && popBox.dataset.solved !== 'true';
-
-        // 🔁 弹窗由不可见 -> 可见 = 新一轮，清空上一轮的穷举记录，允许重新作答
-        if (isPopActive && !wasPopActive) {
-          popBox.dataset.triedMask = '0';
-          popBox.dataset.busy = '0';
-          popBox.dataset.alarmSince = '';
-          isPopupAlarmed = false;
-        }
-
-        // ⏱️ 真弹窗卡了 20 秒还没解掉 -> 提示人工接管
-        if (isPopActive) {
-          if (!popBox.dataset.alarmSince) popBox.dataset.alarmSince = String(Date.now());
-          if (Date.now() - Number(popBox.dataset.alarmSince) > 20000 && !isPopupAlarmed) {
-            isPopupAlarmed = true;
-            log('⚠️ 弹窗小题仍未解决，请手动处理');
-            speak('弹窗小题没解出来，请手动处理');
-          }
-        }
-      }
-
-      // 弹窗已消失 -> 复位警报标志，下一道小题才能重新计数
-      if (!popBox && isPopupAlarmed) isPopupAlarmed = false;
-      wasPopActive = isPopActive;
-
-      // 🧹 孤儿遮罩自愈
       cleanOrphanShade();
-
-      // 弹窗期间：专心解题，不强行续播（没答完题本来也不该继续计时）
-      if (isPopActive) {
-        if (solvePopup) handlePopupQuiz(popBox).catch((e) => console.warn('[UOOC助手Pro] 弹窗处理异常（已拦截）:', e));
-        return;
-      }
 
       // 手动模式到此为止：只保活视频偏好
       if (!engineStarted) return;
@@ -2910,7 +2073,7 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     } catch (e) {
       console.error('[UOOC助手Pro] 主循环异常:', e);
     }
-  }, 800);
+  }
 
   // ==================== 14. 初始化 ====================
 
@@ -2940,12 +2103,11 @@ if (window.self === window.top) { // 防 iframe 多次注入，只在顶层运�
     await waitBody();
     buildPanel();
 
-    // 🔍 讨论网络追踪：向所有 frame 注入 MAIN world 钩子（诊断 + 兜底线索）
-    pageEval('hook').catch(() => {});
-
-    if (isExamPage()) return; // 考试页：只要面板（LLM 答题 + 复制），不挂机不隐身
+    if (!isCoursePage()) return; // 考试页只加载面板。
 
     bindKeyboardEvents();
+    engineReady = true;
+    setInterval(mainTick, 800);
     if (Store.get('engineRunning', false)) safeStartEngine(true);
 
     console.log('[UOOC助手Pro] 初始化完成');

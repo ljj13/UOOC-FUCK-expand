@@ -27,7 +27,7 @@
         <span class="opt-ver" id="opt-ver"></span>
       </div>
       <div class="opt-sub">AI ANSWERING &amp; AUTOMATION</div>
-      <p class="opt-desc">配置你的 AI 服务以及课程自动化默认行为。所有改动即时保存，并同步到课程悬浮面板与扩展 Popup。</p>
+      <p class="opt-desc">配置你的 AI 服务以及课程自动化默认行为。自动化偏好即时保存。AI 配置需要点击「保存配置」。</p>
     </header>
 
     <section class="u-card">
@@ -49,17 +49,8 @@
         <button id="btn-save" class="u-btn u-primary">保存配置</button>
         <button id="btn-test" class="u-btn u-secondary">测试连接</button>
       </div>
-      <div id="status" class="u-banner"></div>
-    </section>
-
-    <section class="u-card">
-      <h2 class="u-card-title">实验性直连接口</h2>
-      <p class="u-card-desc">接口直答（getTaskPaper / commit，章节测验闯关前置尝试）。默认使用页面登录会话，接口失败都会自动回退页面流程；/exam/ 考试页永不使用接口直答与自动交卷。</p>
-      <div class="u-field">
-        <label for="app-token">App Token（可选）</label>
-        <input type="password" id="app-token" class="u-input" placeholder="从手机 App 抓包获取的 Bearer Token，Web 会话被拒时附加">
-      </div>
-      <p class="opt-note">Token 随「保存配置」一起保存到本地。开关在上方「自动化偏好」。</p>
+      <p class="opt-note">测试连接不会修改已保存的配置。清空上面三项并保存即可移除 AI 配置。</p>
+      <div role="status" id="status" class="u-banner"></div>
     </section>
 
     <section class="u-card">
@@ -83,7 +74,7 @@
         <input type="checkbox" id="mute-on">
         <span class="u-switch"></span>
       </label>
-      <label class="u-setting-row" for="play-on" title="自动播放并拦截站点暂停">
+      <label class="u-setting-row" for="play-on" title="自动播放">
         <span class="u-row-text"><span class="u-row-title">自动播放</span><span class="u-row-desc">接管视频播放</span></span>
         <input type="checkbox" id="play-on">
         <span class="u-switch"></span>
@@ -93,24 +84,14 @@
         <input type="checkbox" id="continue-on">
         <span class="u-switch"></span>
       </label>
-      <label class="u-setting-row" for="popup-on" title="视频弹窗小题自动作答">
-        <span class="u-row-text"><span class="u-row-title">弹窗秒答</span><span class="u-row-desc">自动处理视频小题</span></span>
+      <label class="u-setting-row" for="popup-on" title="视频弹出题目时提醒手动处理">
+        <span class="u-row-text"><span class="u-row-title">弹窗提醒</span><span class="u-row-desc">提醒手动处理</span></span>
         <input type="checkbox" id="popup-on">
         <span class="u-switch"></span>
       </label>
-      <label class="u-setting-row" for="disc-on" title="引擎运行且处于课程讨论视图时，AI 生成回复并自动发帖；已回帖持久化去重">
-        <span class="u-row-text"><span class="u-row-title">讨论区</span><span class="u-row-desc">AI 生成回复并自动发帖</span></span>
+      <label class="u-setting-row" for="disc-on" title="引擎运行且处于课程讨论视图时，AI 起草回复，确认后发布；已回帖持久化去重">
+        <span class="u-row-text"><span class="u-row-title">讨论区</span><span class="u-row-desc">AI 起草回复，确认后发布</span></span>
         <input type="checkbox" id="disc-on">
-        <span class="u-switch"></span>
-      </label>
-      <label class="u-setting-row" for="api-direct" title="章节测验闯关时优先尝试 getTaskPaper/commit 接口直答，失败自动回退页面流程；/exam/ 考试页不受影响">
-        <span class="u-row-text"><span class="u-row-title">接口直答</span><span class="u-row-desc">章节测验优先走接口（实验性）</span></span>
-        <input type="checkbox" id="api-direct">
-        <span class="u-switch"></span>
-      </label>
-      <label class="u-setting-row" for="gate-on" title="学习页章节测验自动交卷：重做错题 + 只爆破错题；/exam/ 考试页不自动交卷">
-        <span class="u-row-text"><span class="u-row-title">闯关模式</span><span class="u-row-desc">只重做 / 爆破错题</span></span>
-        <input type="checkbox" id="gate-on">
         <span class="u-switch"></span>
       </label>
       <p class="opt-note">改动即时生效，并同步到课程悬浮面板和扩展 Popup。</p>
@@ -121,7 +102,7 @@
       <div>
         <div class="u-info-title">隐私与权限</div>
         API Key 仅保存在本地 chrome.storage.local。LLM 请求由扩展 Service Worker 发出，不会暴露给课程网页。<br>
-        保存 API 配置时，浏览器会请求对应 API 域名的跨域访问权限（仅此域名）。
+        首次测试或保存 API 配置时，浏览器会请求对应 API 域名的跨域访问权限（仅此域名）。
       </div>
     </section>
 

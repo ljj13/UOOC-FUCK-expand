@@ -6,9 +6,8 @@ const KEYS = {
   'mute-on': 'muteOn',
   'play-on': 'playOn',
   'continue-on': 'continueOn',
-  'popup-on': 'popupSolveOn',
+  'popup-on': 'popupReminderOn',
   'disc-on': 'discussionOn',
-  'gate-on': 'gateOn',
   'llm-on': 'llmEnabled'
 };
 
