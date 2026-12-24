@@ -10,7 +10,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../content/content.js'), 'utf8')
   .replace('    buildPanel();', `    globalThis.panel = {
     start: startEngine, stop: stopEngine, running: () => engineStarted,
-    navigate, discussionTick, logs: logBuf
+    navigate, discussionTick, logs: logBuf, log, clearLogs
   };`);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -60,12 +60,13 @@ async function tab(store, pathname = '/home/learn/index') {
     window, document, navigator: {}, location: new URL('https://example.invalid' + pathname),
     chrome: { storage: store, runtime }, messages, intervals, events,
     AbortController, setTimeout, clearTimeout,
-    setInterval(fn) { intervals.push(fn); },
+    setInterval(fn, ms) { fn.ms = ms; intervals.push(fn); return fn; },
+    clearInterval(fn) { intervals.splice(intervals.indexOf(fn), 1); },
     MouseEvent: class { constructor(type) { this.type = type; } }
   };
   vm.runInNewContext(source, ctx);
   await flush();
-  if (pathname !== '/home/profile') assert.ok(ctx.panel, '初始化应完成');
+  if (pathname.startsWith('/home/learn') || pathname.startsWith('/exam')) assert.ok(ctx.panel, '初始化应完成');
   return ctx;
 }
 
@@ -194,7 +195,7 @@ test('停止引擎会通知后台中止待处理的模型请求', async () => {
     return new Promise(resolve => { finish = resolve; });
   };
   const worker = fs.readFileSync(path.join(__dirname, '../background/background.js'), 'utf8');
-  vm.runInNewContext(worker, { chrome: ctx.chrome, fetch, AbortController, AbortSignal });
+  vm.runInNewContext(worker, { chrome: ctx.chrome, fetch, AbortController, AbortSignal, setTimeout, clearTimeout });
   const job = ctx.panel.discussionTick({ cid: 'test', domInline: true });
   await flush();
   ctx.panel.stop();
@@ -335,4 +336,100 @@ test('停止状态第一次写入失败后重试一次，其他页收到停止�
   assert.equal(b.panel.running(), false);
   assert.equal(attempts, 2);
   assert.equal(store.db.engineRunning, false);
+});
+
+test('课程首页、公告和成绩页不加载面板、轮询或控制视频', async () => {
+  for (const hash of ['', '#/notice', '#/result', '#/result?week=9']) {
+    const ctx = await tab(storage({ engineRunning: true }), '/home/course/1994065504' + hash);
+    assert.equal(ctx.panel, undefined);
+    assert.equal(ctx.intervals.length, 0);
+    assert.equal(ctx.events.play, undefined);
+    assert.equal(ctx.messages.length, 0);
+  }
+});
+
+test('成绩和讨论页之间切换时只启停本页，避免重复轮询', async () => {
+  const store = storage({ engineRunning: true });
+  const ctx = await tab(store, '/home/course/1#/result');
+  for (const hash of ['#/discuss', '#/discusscom', '#/discussdetail/2']) {
+    ctx.location.hash = hash;
+    ctx.events.hashchange();
+    await flush();
+    assert.equal(ctx.panel.running(), true);
+    assert.equal(ctx.intervals.length, 1);
+    ctx.location.hash = '#/result';
+    ctx.events.hashchange();
+    await flush();
+    assert.equal(ctx.panel.running(), false);
+    assert.equal(ctx.intervals.length, 0);
+    assert.equal(store.db.engineRunning, true);
+  }
+});
+
+test('手动模式降频，启动后恢复，停止后仅保留一条慢轮询', async () => {
+  const ctx = await tab(storage());
+  assert.ok(ctx.intervals[0].ms > 800);
+  await ctx.panel.start();
+  assert.equal(ctx.intervals[0].ms, 800);
+  await ctx.panel.stop();
+  assert.equal(ctx.intervals.length, 1);
+  assert.ok(ctx.intervals[0].ms > 800);
+});
+
+test('日志按时间记录，连续相同条目合并，最多保留最近 200 条', async () => {
+  const { panel } = await tab(storage());
+  for (let n = 0; n <= 200; n++) panel.log('测试 ' + n);
+  panel.log('测试 200');
+  assert.equal(panel.logs.length, 200);
+  assert.match(panel.logs[0], /^\d\d:\d\d:\d\d 测试 1$/);
+  assert.match(panel.logs.at(-1), /测试 200 ×2$/);
+});
+
+test('运行日志隐藏当前服务密钥，清空后重新计数', async () => {
+  const { panel } = await tab(storage({ llmConfig: { apiKey: 'dummy-secret' } }));
+  panel.log('异常 dummy-secret');
+  assert.doesNotMatch(panel.logs.at(-1), /dummy-secret/);
+  panel.clearLogs();
+  assert.equal(panel.logs.length, 0);
+  panel.log('异常 dummy-secret');
+  assert.doesNotMatch(panel.logs.at(-1), /×2/);
+});
+
+test('用户确认的讨论发布等待超时，停止引擎并提示核实，避免重复发送', async () => {
+  const ctx = await tab(storage({ engineRunning: true }));
+  ctx.window.confirm = () => true;
+  ctx.reply = { ok: true, data: { choices: [{ message: { content: 'sample' } }] } };
+  let deadline, submissions = 0;
+  const send = ctx.chrome.runtime.sendMessage;
+  ctx.chrome.runtime.sendMessage = msg => {
+    if (msg.fn !== 'submit') return send(msg);
+    submissions++;
+    return new Promise(() => {});
+  };
+  ctx.setTimeout = (fn, ms) => { if (ms === 15000) deadline = fn; };
+  const route = { cid: 'test', domInline: true };
+  const job = ctx.panel.discussionTick(route);
+  await flush();
+  assert.ok(deadline);
+  deadline();
+  await job;
+  await ctx.panel.discussionTick(route);
+  assert.equal(ctx.panel.running(), false);
+  assert.equal(submissions, 1);
+  assert.ok(ctx.panel.logs.some(line => line.includes('超时') && line.includes('核实')));
+});
+
+test('视频播放时每轮只查找一次视频和当前章节，不读取整页文本', async () => {
+  const ctx = await tab(storage({ engineRunning: true }));
+  attachVideo(ctx);
+  const select = ctx.document.querySelectorAll;
+  const queries = [];
+  ctx.document.querySelectorAll = sel => { queries.push(sel); return select(sel); };
+  let reads = 0;
+  Object.defineProperty(ctx.document.body, 'innerText', { get() { reads++; return ''; } });
+  ctx.intervals[0]();
+  await ctx.panel.stop();
+  assert.equal(reads, 0);
+  assert.equal(queries.filter(sel => sel === 'video').length, 1);
+  assert.equal(queries.filter(sel => sel === '.oneline.active, .basic.active').length, 1);
 });

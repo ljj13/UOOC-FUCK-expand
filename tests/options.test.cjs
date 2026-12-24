@@ -34,7 +34,7 @@ async function settings(response, loading, db = { llmConfig: { ...old } }) {
     } }
   };
   const fetch = async (url, init) => { requests.push({ url, init }); return response; };
-  vm.runInNewContext(read('background/background.js'), { chrome, fetch, URL, AbortController, AbortSignal });
+  vm.runInNewContext(read('background/background.js'), { chrome, fetch, URL, AbortController, AbortSignal, setTimeout, clearTimeout });
   const document = { getElementById: id => fields[id] };
   const navigator = { locks: { request: (_, action) => action() } };
   vm.runInNewContext(read('options/options.js'), { chrome, document, URL, navigator });
@@ -139,3 +139,37 @@ test('其他页面变更播放偏好时同步控件，不覆盖未保存的 AI �
   assert.equal(fields['rate-value'].value, '1.25');
   assert.equal(fields.model.value, 'trial');
 });
+
+for (const [type, ms] of [['LLM_TEST', 10000], ['LLM_CHAT', 25000]]) {
+  test(type + ' 在等待响应或读取正文时均可超时，且释放定时器', async () => {
+    for (const body of [false, true]) {
+      const listeners = [];
+      const runtime = { getURL: s => s, onInstalled: { addListener() {} },
+        onMessage: { addListener(fn) { listeners.push(fn); } } };
+      const chrome = { runtime, storage: { local: { get: async () => ({ llmConfig: old }) } } };
+      let fired, deadline, cleared, signal;
+      const fetch = async (_, init) => {
+        signal = init.signal;
+        const wait = () => new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason));
+        });
+        return body ? { ok: true, json: wait } : wait();
+      };
+      vm.runInNewContext(read('background/background.js'), {
+        chrome, fetch, URL, AbortController, AbortSignal,
+        setTimeout(fn, delay) { fired = fn; deadline = delay; return 42; },
+        clearTimeout(id) { cleared = id; }
+      });
+      const reply = new Promise(resolve => listeners.forEach(fn => fn(
+        { type, config: old, payload: { messages: [] } }, { url: 'options/options.html' }, resolve)));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(deadline, ms);
+      fired();
+      const result = await reply;
+      assert.equal(result.ok, false);
+      assert.match(result.error, /超时/);
+      assert.equal(signal.aborted, true);
+      assert.equal(cleared, 42);
+    }
+  });
+}

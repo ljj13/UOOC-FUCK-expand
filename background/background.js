@@ -243,8 +243,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
-  const controller = key ? new AbortController() : null;
-  if (controller) pendingChats.set(key, controller);
+  const controller = new AbortController();
+  if (key) pendingChats.set(key, controller);
+  const timeoutMs = testing ? 10000 : 25000;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    if (controller.signal.aborted) return;
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   (async () => {
     try {
       const cfg = testing ? msg.config : (await chrome.storage.local.get('llmConfig')).llmConfig;
@@ -254,8 +261,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!cfg?.baseUrl || !cfg.apiKey) {
         return sendResponse({ ok: false, error: '未配置 API，请点击面板 ⚙️ 打开设置页' });
       }
+      controller.signal.throwIfAborted();
       const resp = await fetch(normalizeApiUrl(cfg.baseUrl), {
-        signal: controller?.signal,
+        signal: controller.signal,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -269,20 +277,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
       if (!resp.ok) return sendResponse({ ok: false, status: resp.status, error: 'HTTP ' + resp.status });
       const data = await resp.json().catch(() => null);
+      controller.signal.throwIfAborted();
       const text = data?.choices?.[0]?.message?.content;
       if (typeof text !== 'string' || !text.trim()) {
         return sendResponse({ ok: false, error: '服务未返回有效的聊天消息，请检查接口地址和模型' });
       }
       sendResponse(testing ? { ok: true, text: text.trim() } : { ok: true, status: resp.status, data });
     } catch (e) {
-      if (controller?.signal.aborted) return sendResponse({ ok: false, error: '请求已取消' });
+      if (timedOut) return sendResponse({ ok: false, code: 'TIMEOUT', error: `请求超时（${timeoutMs / 1000} 秒），请稍后重试` });
+      if (controller.signal.aborted) return sendResponse({ ok: false, code: 'CANCELLED', error: '请求已取消' });
       sendResponse({
         ok: false,
         error: String((e && e.message) || e) +
           '（若提示 Failed to fetch，请到设置页重新保存配置并同意跨域授权）'
       });
     } finally {
-      if (controller) pendingChats.delete(key);
+      clearTimeout(timer);
+      if (key && pendingChats.get(key) === controller) pendingChats.delete(key);
     }
   })();
 
