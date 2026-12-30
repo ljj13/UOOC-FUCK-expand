@@ -1,0 +1,34 @@
+name: Attach verified v3.3.0 package
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/attach-v3-3-0.yml']
+permissions:
+  contents: write
+jobs:
+  attach:
+    if: github.repository == 'ljj13/UOOC-FUCK-expand'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Download pinned ZIP and verify SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --max-time 40 \
+            'https://raw.githubusercontent.com/ljj13/UOOC-FUCK-expand/5cc45fcd9e8ab9eb7ca90847ffdad62e7610e65f/dist/UOOC-FUCK-expand-v3.3.0.zip' \
+            -o UOOC-FUCK-expand-v3.3.0.zip
+          echo '6424417182157c4c7b88bc97e85b46e83802b321db10e6859383fc666f1197ef  UOOC-FUCK-expand-v3.3.0.zip' | sha256sum --check
+          unzip -tq UOOC-FUCK-expand-v3.3.0.zip
+      - name: Attach ZIP to existing release and compare downloaded bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ljj13/UOOC-FUCK-expand
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/ljj13/UOOC-FUCK-expand/git/ref/tags/v3.3.0 --jq .object.sha)" = '5cc45fcd9e8ab9eb7ca90847ffdad62e7610e65f'
+          test "$(gh api repos/ljj13/UOOC-FUCK-expand/releases/tags/v3.3.0 --jq .id)" = '495823781'
+          gh release upload v3.3.0 UOOC-FUCK-expand-v3.3.0.zip
+          gh release download v3.3.0 --pattern UOOC-FUCK-expand-v3.3.0.zip --dir verification
+          cmp UOOC-FUCK-expand-v3.3.0.zip verification/UOOC-FUCK-expand-v3.3.0.zip
